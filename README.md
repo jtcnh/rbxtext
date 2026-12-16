@@ -17,9 +17,13 @@ command starts the bridge in the background if it isn't running.
 Requires Node 20+.
 
 ```powershell
-npm link                  # puts `rbxtext` on PATH (or run: node bin/rbxtext.js ...)
-rbxtext install-plugin    # copies plugin/RbxText.lua to %LOCALAPPDATA%\Roblox\Plugins
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
+
+This checks Node, runs `npm link` to put `rbxtext` on PATH, and copies
+`plugin/RbxText.lua` to `%LOCALAPPDATA%\Roblox\Plugins`. Options: `-SkipCli`,
+`-SkipPlugin`, `-Uninstall`. Re-run it (or `rbxtext install-plugin`) after
+changing the plugin.
 
 Restart Studio and open a place. The first time, Studio asks whether RbxText
 may make HTTP requests to `127.0.0.1`: allow it. The **RbxText** toolbar button
