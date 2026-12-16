@@ -1,0 +1,16 @@
+{
+  "name": "rbxtext",
+  "version": "0.1.0",
+  "description": "Query a running Roblox Studio session from the command line",
+  "type": "module",
+  "bin": {
+    "rbxtext": "bin/rbxtext.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
