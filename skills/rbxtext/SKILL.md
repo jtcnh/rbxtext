@@ -14,14 +14,18 @@ plain text; every `get` prints values in the form `set` accepts.
 node "${CLAUDE_SKILL_DIR}/scripts/place.mjs"
 ```
 
-It checks the connection and prints everything saved about this place, from its
-folder `~/.rbxtext/places/<place>/`:
+It checks the connection and prints the place's **index**: one line per saved
+file in `~/.rbxtext/places/<place>/` with a description and keywords. Open only
+the files the task needs:
 
-- `notes.md` - facts: key paths, what scripts do, conventions, gotchas
-- `recipes.md` - how to do recurring tasks in this place, step by step
-- `map.md` - generated layout and compact script inventory
+- `notes/<topic>.md` - facts about one area: key paths, what scripts do, conventions, gotchas
+- `recipes/<task>.md` - how to do one recurring task in this place, step by step
+- `map/<service>.md` - generated children and script inventory of one service; `map/overview.md`
 
-Use those paths and recipes directly instead of re-listing the tree.
+Search instead of reading when the index line isn't obvious:
+`node "${CLAUDE_SKILL_DIR}/scripts/place.mjs" --find round timer` matches titles,
+descriptions and keywords, then falls back to the files' text (`file:line: text`).
+Use the paths and recipes you find directly instead of re-listing the tree.
 
 - `no map yet` -> run `node "${CLAUDE_SKILL_DIR}/scripts/place.mjs" --map` once.
 - `studio: not connected` / exit 2 -> read [reference/troubleshooting.md](reference/troubleshooting.md).
@@ -34,17 +38,23 @@ its extension for a local file (`My Place.rbxlx` -> `my-place--rbxlx`).
 
 Assume nothing about a place you have no notes for: find out from the place
 itself (map, `get children`, reading scripts). Then save what you learned in its
-folder so the next session starts from it:
+folder so the next session starts from it. Keep files small and on one topic.
 
-- **notes.md** - one line per fact, path first:
+- **Note** - add lines to the matching `notes/<topic>.md`, or start one with
+  `place.mjs --new note "Round system"`. One fact per line, path first:
   `- game.ServerScriptService.Main.RoundService - round loop; config in ReplicatedStorage.Shared.RoundConfig`
-- **recipes.md** - when you work out how to do a kind of task here (add an item,
-  a level, a shop entry...), write it as a recipe: `## <task>`, numbered steps
-  with exact paths and commands, then gotchas. Before a task, check for a recipe;
-  if following it showed it was wrong or incomplete, fix it.
+- **Recipe** - when you work out how to do a kind of task here (add an item, a
+  level, a shop entry...): `place.mjs --new recipe "Add a shop item"`, then
+  numbered steps with exact paths and commands, then gotchas. Before a task,
+  `--find` a recipe; if following it showed it was wrong or incomplete, fix it.
+- **Front matter** - every file starts with `description:` (one line) and
+  `keywords:` (the names someone would search for: instances, scripts, mechanics).
+  The index is built from these on every `place.mjs` run, so keep them accurate;
+  never edit `index.md` itself.
 
-Fix or delete lines that turned out wrong. After big structural changes, refresh
-the map with `place.mjs --map` (notes and recipes are never touched).
+Fix or delete lines that turned out wrong; split a note file once it covers
+more than one area. After big structural changes, refresh the map with
+`place.mjs --map` (notes and recipes are never touched).
 
 ## Scripts: read here, edit in files
 

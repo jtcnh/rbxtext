@@ -67,13 +67,22 @@ skills/rbxtext/
   SKILL.md                 always-loaded core: start step, top commands, batching rules
   reference/               read on demand: commands, value syntax, troubleshooting, places
   workflows/               read on demand: explore, build, find, scripts
-  scripts/place.mjs        status + everything saved about the open place, in one call
+  scripts/place.mjs        status + the open place's index; --find, --new, --map
 ```
 
-Place knowledge lives outside the plugin, in `~/.rbxtext/places/<place>/`
-(`notes.md`, `recipes.md`, generated `map.md`), so plugin updates never touch it.
-Agents run `place.mjs` first instead of re-listing the tree, and write what they
-learn back to the notes and recipes. Set `RBXTEXT_PLACES_DIR` to keep it
+Place knowledge lives outside the plugin, so plugin updates never touch it:
+
+```
+~/.rbxtext/places/<place>/
+  index.md                 generated: each file below with description + keywords
+  notes/<topic>.md         facts about one area (agent-written)
+  recipes/<task>.md        how to do one recurring task (agent-written)
+  map/<service>.md         generated children + script inventory per service
+```
+
+Agents read the index first, open only the files they need (or `--find` by
+keyword), and write what they learn back as small topic files with front matter.
+Older `notes.md` / `recipes.md` / `map.md` folders are split up automatically. Set `RBXTEXT_PLACES_DIR` to keep it
 elsewhere, e.g. in the game's repo. Scripts are read with rbxtext but changed
 through Rojo or Studio Script Sync.
 

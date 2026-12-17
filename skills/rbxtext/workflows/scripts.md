@@ -13,13 +13,13 @@ place's file sync, so edits land in files the user versions and reviews:
 
 ## Find the synced files (once per place, then note it)
 
-1. Check the place's `notes.md` for a line like
+1. `place.mjs --find scripts sync` - look for a line like
    `- scripts: Rojo, C:\Games\X\default.project.json` and use it.
 2. Otherwise look in the working directory and its parents for `*.project.json`;
    read its tree to map instance paths to files.
 3. Still nothing: ask the user whether the place uses Rojo or Script Sync and
    where the files are. Don't guess, and don't write `Source` with rbxtext.
-4. Save the answer in `notes.md` (path first), e.g.
+4. Save the answer in `notes/scripts.md` (keywords: `scripts, rojo, sync`), e.g.
    `- scripts: Script Sync folder C:\Users\me\Documents\MyGame\src`.
 
 ## Read a script
@@ -41,4 +41,4 @@ Edit the synced file with your normal file tools. Instances the code relies on
 (RemoteEvents, folders, models, attributes) are still made with rbxtext,
 unless the Rojo project defines them in its tree.
 
-Add what each important script does to `notes.md`.
+Add what each important script does to the `notes/<topic>.md` for its area.

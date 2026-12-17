@@ -2,7 +2,8 @@
 
 In order, stop at the first that works:
 
-1. **The place's notes, recipes and map** (`place.mjs` output) - known paths.
+1. **The place's saved knowledge** - `place.mjs --find <name or mechanic>` searches
+   notes, recipes and map files; open the file it names.
 2. **What the user has selected**: `rbxtext get selection` - when they say "this
    part", "the selected model".
 3. **Name / class search** - `--name` is a case-insensitive substring, `--class` uses `IsA`:
@@ -28,4 +29,5 @@ In order, stop at the first that works:
    rbxtext get near game.Workspace.Map.Door --radius 3
    ```
 
-Record anything you had to search for in the place's `notes.md`.
+Record anything you had to search for in the place's `notes/<topic>.md`, with
+its name in the file's `keywords`.

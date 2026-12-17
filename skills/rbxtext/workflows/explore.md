@@ -3,7 +3,8 @@
 Goal: learn the structure with the fewest lines of output, and write down what
 you learn so the next session skips this.
 
-1. `node <skill>/scripts/place.mjs` - if the notes, recipes and map cover what you need, stop here.
+1. `node <skill>/scripts/place.mjs` prints the place index; `--find <words>` searches it.
+   Open the `map/<service>.md` or `notes/` file that covers the area; if that answers it, stop here.
 2. Unknown subtree: one batch, widest view first.
    ```
    get summary   <path>
@@ -17,7 +18,7 @@ you learn so the next session skips this.
    Hitting `... N more` means narrow further, not raise `--limit`.
 4. Inspecting an instance: `get allprops` (defaults are hidden, so it's short)
    plus `get bounds` for anything physical.
-5. Before finishing, add what mattered to the place's `notes.md` (see SKILL.md):
+5. Before finishing, add what mattered to the place's `notes/<topic>.md` (see SKILL.md):
    which folder holds what, key models, naming patterns (`Map.Zones.Zone[1..8]`).
 
 Common Roblox layout to check first (scripts usually live here):
