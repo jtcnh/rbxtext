@@ -1,0 +1,12 @@
+{
+  "name": "rbxtext",
+  "description": "Read and edit the place open in Roblox Studio from Claude, via the rbxtext CLI",
+  "owner": { "name": "jtcnh" },
+  "plugins": [
+    {
+      "name": "rbxtext",
+      "source": "./",
+      "description": "rbxtext CLI skills for Roblox Studio: explore, find, build, and per-place notes. Run /rbxtext:setup after installing."
+    }
+  ]
+}

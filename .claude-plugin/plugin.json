@@ -1,0 +1,8 @@
+{
+  "name": "rbxtext",
+  "description": "Read and edit the place open in Roblox Studio with the rbxtext CLI. Run /rbxtext:setup after installing.",
+  "author": { "name": "jtcnh" },
+  "homepage": "https://github.com/jtcnh/rbxtext",
+  "repository": "https://github.com/jtcnh/rbxtext",
+  "license": "MIT"
+}

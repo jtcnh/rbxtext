@@ -14,29 +14,65 @@ The bridge queues requests from every terminal, runs them in Studio one at a
 time, and returns each answer to the terminal that asked. Any `get`/`set`
 command starts the bridge in the background if it isn't running.
 
-## Setup
+## Install
 
-Requires Node 20+.
+Requires [Claude Code](https://claude.com/claude-code), Node 20+ and git.
+
+1. Install the plugin (one line, in a terminal):
+
+   ```
+   claude plugin install rbxtext --marketplace jtcnh/rbxtext
+   ```
+
+   Or inside Claude Code: `/plugin install rbxtext --marketplace jtcnh/rbxtext`
+
+2. In Claude Code, run:
+
+   ```
+   /rbxtext:setup
+   ```
+
+   It installs the `rbxtext` CLI (`npm install -g github:jtcnh/rbxtext`), copies
+   the RbxText plugin into Studio, walks you through connecting Studio (allow
+   HTTP requests to `127.0.0.1` when Studio asks), and builds a map of your place.
+
+Run `/rbxtext:setup` again to update. Only one Studio window can use a bridge
+at a time; the **RbxText** toolbar button connects and disconnects it.
+
+### Without Claude Code / developing rbxtext
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-This checks Node, runs `npm link` to put `rbxtext` on PATH, and copies
-`plugin/RbxText.lua` to `%LOCALAPPDATA%\Roblox\Plugins`. Options: `-SkipCli`,
-`-SkipPlugin`, `-Uninstall`. Re-run it (or `rbxtext install-plugin`) after
-changing the plugin.
+This checks Node, runs `npm link` in this checkout to put `rbxtext` on PATH, and
+copies `plugin/RbxText.lua` to `%LOCALAPPDATA%\Roblox\Plugins`. Options:
+`-SkipCli`, `-SkipPlugin`, `-Uninstall`. Re-run it (or `rbxtext install-plugin`)
+after changing the plugin.
 
-Restart Studio and open a place. The first time, Studio asks whether RbxText
-may make HTTP requests to `127.0.0.1`: allow it. The **RbxText** toolbar button
-connects and disconnects. Only one Studio window can use a bridge at a time.
+### The Claude plugin
 
-### Claude skills
+This repo is also a Claude Code plugin (`.claude-plugin/`) with two skills:
 
-`skill/` holds two Claude skills: `rbxtext` (command sheet, workflows and
-per-place maps of known paths) and `rbxtext-setup`. Install them with
-`powershell -ExecutionPolicy Bypass -File .\skill\install-skills.ps1`; see
-[skill/README.md](skill/README.md).
+| Skill | Does |
+|---|---|
+| `rbxtext` | Loads for Roblox Studio tasks: command sheet, batching rules, workflows, per-place notes |
+| `/rbxtext:setup` | Installs or repairs the CLI, the Studio plugin and the connection |
+
+```
+skills/rbxtext/
+  SKILL.md                 always-loaded core: start step, top commands, batching rules
+  reference/               read on demand: commands, value syntax, troubleshooting, places
+  workflows/               read on demand: explore, build, find, scripts
+  scripts/place.mjs        status + everything saved about the open place, in one call
+```
+
+Place knowledge lives outside the plugin, in `~/.rbxtext/places/<place>/`
+(`notes.md`, `recipes.md`, generated `map.md`), so plugin updates never touch it.
+Agents run `place.mjs` first instead of re-listing the tree, and write what they
+learn back to the notes and recipes. Set `RBXTEXT_PLACES_DIR` to keep it
+elsewhere, e.g. in the game's repo. Scripts are read with rbxtext but changed
+through Rojo or Studio Script Sync.
 
 ## Usage
 
@@ -68,8 +104,15 @@ Some part name
 
 - `get allprops` lists only values that differ from a new instance of the
   class. `--all` lists every property and marks read-only ones `(ro)`.
-- `get descendants` stops at 2000 lines by default and says how many it left out.
-  Narrow it with `--depth`, `--class` (uses `IsA`) and `--name`.
+- `get children`/`get descendants` collapse same-named siblings into one line,
+  `game.Workspace.Tree.Fruit[*]<Part> x10`, and merge their children; `--expand`
+  lists each instance. `get descendants` stops at 2000 lines by default and says
+  how many it left out. Narrow it with `--depth`, `--class` (uses `IsA`) and `--name`.
+- `move <path> --by dx,dy,dz` / `--to x,y,z[,rx,ry,rz]` moves a model or part by
+  its pivot (a folder's contents with `--by`); `clone` takes the same flags.
+  `get pivot` prints the pivot.
+- `get near <path|x,y,z> [--radius R] [--size x,y,z]` lists what overlaps, touches
+  or is near a box: check a spot before placing something there.
 - `get summary` counts descendants by class. Use it first on a big tree.
 - Every write is a single undo step in Studio. `destroy` sets `Parent = nil`
   rather than calling `Destroy()`, so undo can bring the instance back.
@@ -87,6 +130,15 @@ Some part name
   Listings add `[n]` whenever siblings share a name. An unindexed path that
   matches several instances fails with exit code 4.
 - Names with spaces, dots or brackets are quoted: `'game.Workspace."Body Colors"'`.
+- Wildcards select many instances: `Name[*]` (every child called Name), `*`
+  (every child), `**` (any depth), filtered by `--class`/`--name`. They work with
+  `get property/attribute/allprops/class/tags/bounds/pivot`, `set`, `move` and
+  `destroy`. A wildcard write is one undo step and changes nothing if any match fails:
+
+  ```text
+  $ rbxtext set property game.Workspace.Tree.Fruit[*].Color #fff200
+  10 instances: #fff200
+  ```
 - `get` prints values in the same form `set` accepts:
 
   | Type | Text |

@@ -2,7 +2,7 @@
 
 In order, stop at the first that works:
 
-1. **The place map** (`place.mjs` output) - known paths and notes.
+1. **The place's notes, recipes and map** (`place.mjs` output) - known paths.
 2. **What the user has selected**: `rbxtext get selection` - when they say "this
    part", "the selected model".
 3. **Name / class search** - `--name` is a case-insensitive substring, `--class` uses `IsA`:
@@ -19,12 +19,13 @@ In order, stop at the first that works:
    ```
    Or find the script that uses the tag (`CollectionService:GetTagged("X")`) and
    read how it's set up.
-5. **Who references a script/module** - grep sources:
-   ```powershell
-   rbxtext get descendants game.ServerScriptService --class LuaSourceContainer |
-     ForEach-Object { 'get source ' + ($_ -replace '<.*$','') } | rbxtext batch |
-     Select-String -Pattern '^> |require\(.*RoundService' 
+5. **Who references a script/module, or uses a tag/attribute** - search the
+   synced script files (Rojo / Script Sync, see [scripts.md](scripts.md)) with
+   your normal search tools, not through rbxtext.
+6. **By position** - what is at or around a spot or an instance:
    ```
-   (`> ` lines say which script the matches below belong to.)
+   rbxtext get near -120,5,40 --radius 10
+   rbxtext get near game.Workspace.Map.Door --radius 3
+   ```
 
-Record anything you had to search for in the place's Notes.
+Record anything you had to search for in the place's `notes.md`.

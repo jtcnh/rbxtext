@@ -11,7 +11,8 @@ Check with `rbxtext status` (exit 2 = something is not connected).
 | Exit 7 timeout | Studio is busy (play mode, modal dialog, long script) or the plugin was disabled mid-call. Ask the user to check Studio; raise `--timeout` for big `descendants` calls |
 | `could not start the bridge` | Read `~/.rbxtext/server.log`. Port in use → `rbxtext stop` or pick another port |
 | Property type errors / "API dump not loaded" | Bridge couldn't download the API dump (offline). It retries on next `serve`; cache is `~/.rbxtext/api-dump-*.json` |
-| `rbxtext: command not found` | Use the `rbxtext-setup` skill |
-| After changing `plugin/RbxText.lua` | `rbxtext install-plugin`, then restart Studio |
+| `rbxtext: command not found` | User runs `/rbxtext:setup` |
+| After changing `plugin/RbxText.lua` | `rbxtext install-plugin`; Studio reloads local plugins within seconds (check the version in `rbxtext status`), else restart Studio |
+| `status` shows no `place id` | Old plugin: `rbxtext install-plugin`. Without the id, `place.mjs` files a published place under its name instead of `published-<id>` |
 
 Don't loop on retries when Studio isn't connected: tell the user what to click and stop.
