@@ -254,6 +254,16 @@ function migrateLegacy(name, dir) {
   return true;
 }
 
+// Rewrite a "# <kind>: <old name>" first line to the live place name.
+export function syncHeading(file, kind, place) {
+  const text = readFileSync(file, "utf8");
+  const re = new RegExp(`^(\uFEFF?)# ${kind}: (.*)$`, "m");
+  const m = re.exec(text);
+  if (!m || m.index !== 0 || m[2] === place) return false;
+  writeFileSync(file, text.replace(re, `$1# ${kind}: ${place}`));
+  return true;
+}
+
 function arg(name) {
   const i = process.argv.indexOf(`--${name}`);
   return i > 0 ? process.argv[i + 1] : undefined;
@@ -299,6 +309,9 @@ function main() {
   const map = join(dir, "map.md");
   if (!existsSync(notes)) writeFileSync(notes, NOTES_TEMPLATE(place));
   if (!existsSync(recipes)) writeFileSync(recipes, RECIPES_TEMPLATE(place));
+  // A published place keeps its folder when it is renamed: keep the headings current.
+  syncHeading(notes, "Notes", place);
+  syncHeading(recipes, "Recipes", place);
 
   if (has("map")) {
     writeFileSync(map, buildMap(place));

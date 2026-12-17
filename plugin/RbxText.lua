@@ -8,8 +8,9 @@ local Selection = game:GetService("Selection")
 local CollectionService = game:GetService("CollectionService")
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 
-local VERSION = "0.4.0"
+local VERSION = "0.5.0"
 local HEARTBEAT_SECONDS = 2 -- the bridge drops the session after ~8s of silence
+local DEFAULT_HOST = "127.0.0.1"
 local DEFAULT_PORT = 7878
 local LIST_LIMIT = 2000
 local STRING_PREVIEW = 200
@@ -19,12 +20,13 @@ if not RunService:IsEdit() then
 	return
 end
 
-local port = plugin:GetSetting("port") or DEFAULT_PORT
+local host = plugin:GetSetting("host") or DEFAULT_HOST
+local port = tonumber(plugin:GetSetting("port")) or DEFAULT_PORT
 local enabled = plugin:GetSetting("enabled")
 if enabled == nil then
 	enabled = true
 end
-local baseUrl = "http://127.0.0.1:" .. tostring(port)
+local baseUrl = "http://" .. host .. ":" .. tostring(port)
 local SESSION = HttpService:GenerateGUID(false)
 
 local function fail(code, msg)
@@ -186,7 +188,7 @@ local function hasWildcard(segs, count)
 	return false
 end
 
-local WILDCARD_HINT = "wildcards (*, **, Name[*]) work with get property/attribute/allprops/class/tags/bounds/pivot, set, move and destroy"
+local WILDCARD_HINT = "wildcards (*, **, Name[*]) work with get property/attribute/allprops/class/tags/bounds/pivot/project/children/descendants/summary, set, move, resize and destroy"
 
 local function resolveSegs(segs, count)
 	if hasWildcard(segs, count) then
@@ -343,6 +345,24 @@ local function num(x)
 	return s
 end
 
+-- Degrees normalised to (-180, 180], so 180 and -180 print the same.
+local function deg(r)
+	local d = math.deg(r) % 360
+	if d > 180 then
+		d -= 360
+	end
+	local s = num(d)
+	if s == "-180" then
+		s = "180"
+	end
+	return s
+end
+
+local function rotText(cf)
+	local rx, ry, rz = cf:ToOrientation()
+	return deg(rx) .. "," .. deg(ry) .. "," .. deg(rz)
+end
+
 local function hex(c)
 	local function b(v)
 		return math.clamp(math.round(v * 255), 0, 255)
@@ -382,8 +402,7 @@ local function fmt(v, quoteStrings)
 		return num(v.X) .. "," .. num(v.Y)
 	elseif t == "CFrame" then
 		local s = num(v.X) .. "," .. num(v.Y) .. "," .. num(v.Z)
-		local rx, ry, rz = v:ToOrientation()
-		local r = num(math.deg(rx)) .. "," .. num(math.deg(ry)) .. "," .. num(math.deg(rz))
+		local r = rotText(v)
 		if r ~= "0,0,0" then
 			s ..= "," .. r
 		end
@@ -836,9 +855,12 @@ GET.allprops = function(req)
 	return if #out == 0 then "(all defaults)" else table.concat(out, "\n")
 end
 
+local hintFor -- defined after the bounds helpers
+
 local function childLine(path, inst)
 	local n = #inst:GetChildren()
-	return path .. "<" .. inst.ClassName .. ">" .. (if n > 0 then " +" .. n else "")
+	local hint = hintFor(inst)
+	return path .. "<" .. inst.ClassName .. ">" .. (if n > 0 then " +" .. n else "") .. (if hint then " (" .. hint .. ")" else "")
 end
 
 -- Collapsed listings: same-named siblings become one line `Name[*]<Class> xN`, and
@@ -887,6 +909,34 @@ local function groupLine(path, insts, withChildren)
 	end
 	if withChildren and kids > 0 then
 		s ..= " +" .. kids
+	end
+	-- Default-named containers (Model, Folder...) say what they are, numbered like [n]
+	-- when the group is one parent's children.
+	local sameParent = true
+	for _, i in insts do
+		if i.Parent ~= insts[1].Parent then
+			sameParent = false
+			break
+		end
+	end
+	if #insts == 1 then
+		local hint = hintFor(insts[1])
+		if hint then
+			s ..= " (" .. hint .. ")"
+		end
+	elseif sameParent and #insts <= 6 then
+		local hints = {}
+		for n, i in insts do
+			local hint = hintFor(i)
+			if not hint then
+				hints = nil
+				break
+			end
+			table.insert(hints, n .. ": " .. hint)
+		end
+		if hints then
+			s ..= " (" .. table.concat(hints, "; ") .. ")"
+		end
 	end
 	return s
 end
@@ -1016,8 +1066,7 @@ end
 
 local function boxText(cf, size)
 	local s = "pos=" .. vec(cf.Position) .. " size=" .. vec(size)
-	local rx, ry, rz = cf:ToOrientation()
-	local r = num(math.deg(rx)) .. "," .. num(math.deg(ry)) .. "," .. num(math.deg(rz))
+	local r = rotText(cf)
 	if r ~= "0,0,0" then
 		s ..= " rot=" .. r
 	end
@@ -1068,6 +1117,40 @@ local function instanceAabb(inst)
 		return nil
 	end
 	return lo, hi
+end
+
+local function dims(v)
+	return num(v.X) .. "x" .. num(v.Y) .. "x" .. num(v.Z)
+end
+
+-- A short description of a container still called by its class name ("Model").
+hintFor = function(inst)
+	if inst.Name ~= inst.ClassName or not (inst:IsA("Model") or inst:IsA("Folder")) or inst.Parent == game then
+		return nil
+	end
+	local desc = inst:GetDescendants()
+	if #desc == 0 then
+		return "empty"
+	end
+	local s
+	if inst:FindFirstChildOfClass("Humanoid") then
+		s = "Humanoid rig, " .. #desc .. " desc"
+	else
+		local counts, top, topN = {}, nil, 0
+		for _, d in desc do
+			local c = d.ClassName
+			counts[c] = (counts[c] or 0) + 1
+			if counts[c] > topN then
+				top, topN = c, counts[c]
+			end
+		end
+		s = topN .. " " .. top .. (if #desc > topN then ", " .. #desc .. " desc" else "")
+	end
+	local lo, hi = instanceAabb(inst)
+	if lo and (hi - lo).Magnitude > 1e-6 then
+		s ..= ", " .. dims(hi - lo)
+	end
+	return s
 end
 
 GET.bounds = function(req)
@@ -1133,26 +1216,84 @@ local function itemOf(part, target)
 	return best
 end
 
-GET.near = function(req)
-	local o = req.opts
-	local target, lo, hi
-	local isPoint = string.match(req.path, "^%s*%-?[%d%.]+%s*,") ~= nil
-	if isPoint then
-		local n = numbers(req.path, { 3 }, "point")
-		local p = Vector3.new(n[1], n[2], n[3])
-		local half = Vector3.zero
-		if o.size then
-			local s = numbers(o.size, { 3 }, "--size")
-			half = Vector3.new(s[1], s[2], s[3]) / 2
+-- Separating-axis test for two oriented boxes. Returns the overlap depth (> 0 when
+-- they interpenetrate), or minus the largest separation found (<= 0 when apart).
+local function obbOverlap(cfA, sizeA, cfB, sizeB)
+	local A = { cfA.RightVector, cfA.UpVector, cfA.LookVector }
+	local B = { cfB.RightVector, cfB.UpVector, cfB.LookVector }
+	local ha, hb = sizeA / 2, sizeB / 2
+	local d = cfB.Position - cfA.Position
+	local best = math.huge
+	local function test(L)
+		local m = L.Magnitude
+		if m < 1e-6 then
+			return
 		end
-		lo, hi = p - half, p + half
-	else
-		target = resolve(req.path)
-		lo, hi = instanceAabb(target)
-		if not lo then
-			fail("bad_value", label(target) .. " has no parts to search around")
+		L = L / m
+		local ra = ha.X * math.abs(A[1]:Dot(L)) + ha.Y * math.abs(A[2]:Dot(L)) + ha.Z * math.abs(A[3]:Dot(L))
+		local rb = hb.X * math.abs(B[1]:Dot(L)) + hb.Y * math.abs(B[2]:Dot(L)) + hb.Z * math.abs(B[3]:Dot(L))
+		local sep = ra + rb - math.abs(d:Dot(L))
+		if sep < best then
+			best = sep
 		end
 	end
+	for i = 1, 3 do
+		test(A[i])
+		test(B[i])
+	end
+	for i = 1, 3 do
+		for j = 1, 3 do
+			test(A[i]:Cross(B[j]))
+		end
+	end
+	return best
+end
+
+local function isPointText(text)
+	return string.match(text, "^%s*%-?[%d%.]+%s*,") ~= nil
+end
+
+-- The box `get near` tests: a point (+ --size, --rot) or an instance's own box.
+local function queryBox(req)
+	local o = req.opts
+	if isPointText(req.path) then
+		local n = numbers(req.path, { 3 }, "point")
+		local size = Vector3.zero
+		if o.size then
+			local sz = numbers(o.size, { 3 }, "--size")
+			size = Vector3.new(sz[1], sz[2], sz[3])
+		end
+		local cf = CFrame.new(n[1], n[2], n[3])
+		if o.rot then
+			local r = numbers(o.rot, { 3 }, "--rot")
+			cf *= CFrame.fromOrientation(math.rad(r[1]), math.rad(r[2]), math.rad(r[3]))
+		end
+		return cf, size, nil
+	end
+	if o.rot or o.size then
+		fail("usage", "--size and --rot describe a box around a point: get near x,y,z --size w,h,d --rot rx,ry,rz")
+	end
+	local target = resolve(req.path)
+	if target:IsA("BasePart") then
+		return target.CFrame, target.Size, target
+	elseif target:IsA("Model") then
+		local ok, cf, size = pcall(target.GetBoundingBox, target)
+		if ok then
+			return cf, size, target
+		end
+	end
+	local lo, hi = instanceAabb(target)
+	if not lo then
+		fail("bad_value", label(target) .. " has no parts to search around")
+	end
+	return CFrame.new((lo + hi) / 2), hi - lo, target
+end
+
+GET.near = function(req)
+	local o = req.opts
+	local cf, size, target = queryBox(req)
+	local exact, perPart = o.exact == true, o.parts == true
+	local lo, hi = aabb(cf, size)
 	local radius = tonumber(o.radius) or 5
 	local limit = tonumber(o.limit) or 30
 	local qlo, qhi = lo - Vector3.one * radius, hi + Vector3.one * radius
@@ -1163,29 +1304,66 @@ GET.near = function(req)
 	local hits = workspace:GetPartBoundsInBox(CFrame.new((qlo + qhi) / 2), qhi - qlo, params)
 
 	local items, order = {}, {}
+	local rotatedOverlap = false
 	for _, part in hits do
-		local plo, phi = aabb(part.CFrame, part.Size)
-		local item = itemOf(part, target)
-		local e = items[item]
-		if not e then
-			e = { inst = item, gap = math.huge, pen = 0, parts = 0 }
-			items[item] = e
-			table.insert(order, e)
+		local gap, pen
+		if exact then
+			local sep = obbOverlap(cf, size, part.CFrame, part.Size)
+			if sep > 0 then
+				gap, pen = 0, sep
+			else
+				gap, pen = -sep, 0
+			end
+		else
+			local plo, phi = aabb(part.CFrame, part.Size)
+			gap = boxGap(lo, hi, plo, phi)
+			pen = boxPenetration(lo, hi, plo, phi)
+			if pen > 0.05 and rotText(part.CFrame) ~= "0,0,0" then
+				rotatedOverlap = true
+			end
 		end
-		e.parts += 1
-		e.gap = math.min(e.gap, boxGap(lo, hi, plo, phi))
-		e.pen = math.max(e.pen, boxPenetration(lo, hi, plo, phi))
+		if gap <= radius then
+			local item = if perPart then part else itemOf(part, target)
+			local e = items[item]
+			if not e then
+				e = { inst = item, gap = math.huge, pen = 0, parts = 0 }
+				items[item] = e
+				table.insert(order, e)
+			end
+			e.parts += 1
+			e.gap = math.min(e.gap, gap)
+			e.pen = math.max(e.pen, pen)
+		end
 	end
 	table.sort(order, function(a, b)
-		if a.gap ~= b.gap then
-			return a.gap < b.gap
+		if a.pen ~= b.pen then
+			return a.pen > b.pen
 		end
-		return a.pen > b.pen
+		return a.gap < b.gap
 	end)
 
-	local zeroBox = (hi - lo).Magnitude < 1e-6
+	local overlapping = 0
+	for _, e in order do
+		if e.pen > 0.05 then
+			overlapping += 1
+		end
+	end
+	local zeroBox = size.Magnitude < 1e-6
+	local rot = rotText(cf)
+	local verdict = if overlapping == 0
+		then "clear"
+		else string.format("%d overlap%s", overlapping, if overlapping == 1 then "" else "s")
 	local out = {
-		string.format("box pos=%s size=%s radius=%s: %d item%s", vec((lo + hi) / 2), vec(hi - lo), num(radius), #order, if #order == 1 then "" else "s"),
+		string.format(
+			"box pos=%s size=%s%s radius=%s (%s): %s, %d nearby",
+			vec(cf.Position),
+			vec(size),
+			if rot ~= "0,0,0" then " rot=" .. rot else "",
+			num(radius),
+			if exact then "exact" else "world-aligned",
+			verdict,
+			#order - overlapping
+		),
 	}
 	for i, e in order do
 		if i > limit then
@@ -1200,11 +1378,134 @@ GET.near = function(req)
 		else
 			rel = "gap " .. num(e.gap)
 		end
-		local ilo, ihi = instanceAabb(e.inst)
-		local size = if ilo then " size=" .. vec(ihi - ilo) else ""
-		table.insert(out, label(e.inst) .. " " .. rel .. size .. (if e.parts > 1 then " parts=" .. e.parts else ""))
+		local extent
+		if e.inst:IsA("BasePart") then
+			extent = " " .. boxText(e.inst.CFrame, e.inst.Size)
+		else
+			local ilo, ihi = instanceAabb(e.inst)
+			extent = if ilo then " size=" .. vec(ihi - ilo) else ""
+		end
+		table.insert(out, label(e.inst) .. " " .. rel .. extent .. (if e.parts > 1 then " parts=" .. e.parts else ""))
+	end
+	if rotatedOverlap then
+		table.insert(out, "(rotated parts were tested by their world-aligned boxes; --exact tests their real boxes, --parts lists each part)")
 	end
 	return table.concat(out, "\n")
+end
+
+-- Map screen axes to world axes: "+X", "-Z", ...
+local function axisName(v)
+	local name, best = "X", v.X
+	if math.abs(v.Y) > math.abs(best) then
+		name, best = "Y", v.Y
+	end
+	if math.abs(v.Z) > math.abs(best) then
+		name, best = "Z", v.Z
+	end
+	return (if best >= 0 then "+" else "-") .. name
+end
+
+local function viewCamera()
+	local cam = workspace.CurrentCamera
+	if not cam then
+		fail("not_found", "no current camera")
+	end
+	return cam
+end
+
+-- Where the centre of the view meets the world (or the Y=0 plane).
+local function groundPoint(cam)
+	local cf = cam.CFrame
+	local hit = workspace:Raycast(cf.Position, cf.LookVector * 20000)
+	if hit then
+		return hit.Position
+	end
+	if math.abs(cf.LookVector.Y) > 1e-4 then
+		local t = -cf.Position.Y / cf.LookVector.Y
+		if t > 0 then
+			return cf.Position + cf.LookVector * t
+		end
+	end
+	return nil
+end
+
+GET.view = function()
+	local cam = viewCamera()
+	local cf, vp = cam.CFrame, cam.ViewportSize
+	local look = cf.LookVector
+	local pitch = math.deg(math.asin(math.clamp(-look.Y, -1, 1))) -- 90 = looking straight down
+	local out = {
+		string.format(
+			"camera pos=%s look=%s pitch=%s fov=%s viewport=%dx%d",
+			vec(cf.Position),
+			vec(look),
+			num(pitch),
+			num(cam.FieldOfView),
+			math.round(vp.X),
+			math.round(vp.Y)
+		),
+		string.format("screen-right=%s (%s) screen-up=%s (%s)", axisName(cf.RightVector), vec(cf.RightVector), axisName(cf.UpVector), vec(cf.UpVector)),
+	}
+	-- Looking down, a screenshot's top is the horizontal part of the camera's up vector.
+	local flatUp = Vector3.new(cf.UpVector.X, 0, cf.UpVector.Z)
+	local flatRight = Vector3.new(cf.RightVector.X, 0, cf.RightVector.Z)
+	if pitch > 30 and flatUp.Magnitude > 0.05 and flatRight.Magnitude > 0.05 then
+		table.insert(out, string.format("on the ground: image-top=%s image-right=%s", axisName(flatUp.Unit), axisName(flatRight.Unit)))
+	end
+	local g = groundPoint(cam)
+	if g then
+		local dist = (g - cf.Position).Magnitude
+		local pxPerStud = vp.Y / (2 * dist * math.tan(math.rad(cam.FieldOfView) / 2))
+		table.insert(
+			out,
+			string.format("ground-center=%s distance=%s scale=%spx/stud (%s at 1080p)", vec(g), num(dist), num(pxPerStud), num(pxPerStud * 1080 / vp.Y))
+		)
+	end
+	table.insert(out, "get project <path|x,y,z> gives where things are on screen (u,v 0..1 from the top-left)")
+	return table.concat(out, "\n")
+end
+
+local function projectPoint(cam, p)
+	local v, onScreen = cam:WorldToViewportPoint(p)
+	local vp = cam.ViewportSize
+	local s = string.format("u,v=%s,%s px=%d,%d", num(v.X / vp.X), num(v.Y / vp.Y), math.round(v.X), math.round(v.Y))
+	if v.Z < 0 then
+		s ..= " behind-camera"
+	elseif not onScreen then
+		s ..= " offscreen"
+	end
+	return s
+end
+
+GET.project = function(req)
+	local cam = viewCamera()
+	if isPointText(req.path) then
+		local n = numbers(req.path, { 3 }, "point")
+		return projectPoint(cam, Vector3.new(n[1], n[2], n[3]))
+	end
+	local inst = resolve(req.path)
+	local lo, hi = instanceAabb(inst)
+	if not lo then
+		fail("bad_value", label(inst) .. " has no position")
+	end
+	local center = (lo + hi) / 2
+	local s = projectPoint(cam, center) .. " center=" .. vec(center)
+	-- Screen extent of the world box: helps match a blob's footprint.
+	local vp = cam.ViewportSize
+	local umin, umax, vmin, vmax = math.huge, -math.huge, math.huge, -math.huge
+	for _, x in { lo.X, hi.X } do
+		for _, y in { lo.Y, hi.Y } do
+			for _, z in { lo.Z, hi.Z } do
+				local v = cam:WorldToViewportPoint(Vector3.new(x, y, z))
+				umin, umax = math.min(umin, v.X / vp.X), math.max(umax, v.X / vp.X)
+				vmin, vmax = math.min(vmin, v.Y / vp.Y), math.max(vmax, v.Y / vp.Y)
+			end
+		end
+	end
+	if (hi - lo).Magnitude > 1e-6 then
+		s ..= string.format(" spans u=%s..%s v=%s..%s", num(umin), num(umax), num(vmin), num(vmax))
+	end
+	return s
 end
 
 GET.summary = function(req)
@@ -1266,11 +1567,11 @@ end
 
 local SET = {}
 
-SET.property = function(req)
-	local inst, prop = resolveLeaf(req.path, "Property")
+-- Parse `text` by the property's type, assign it, and return the new value as text.
+local function setProp(inst, prop, text)
 	if prop == "Source" and inst:IsA("LuaSourceContainer") then
-		setScriptSource(inst, req.value)
-		local _, n = string.gsub(req.value, "\n", "")
+		setScriptSource(inst, text)
+		local _, n = string.gsub(text, "\n", "")
 		return "(" .. (n + 1) .. " lines)"
 	end
 	local ok, current = readProp(inst, prop)
@@ -1287,7 +1588,7 @@ SET.property = function(req)
 	else
 		typeName, category = typeOfValue(current)
 	end
-	local value = parseValue(req.value, typeName, category)
+	local value = parseValue(text, typeName, category)
 	if typeName == "Content" and type(value) == "string" then
 		-- Older Content properties take a string; newer ones need a Content object.
 		local ok = pcall(function()
@@ -1300,6 +1601,11 @@ SET.property = function(req)
 	assign(inst, prop, value)
 	local _, now = readProp(inst, prop)
 	return fmt(now, false)
+end
+
+SET.property = function(req)
+	local inst, prop = resolveLeaf(req.path, "Property")
+	return setProp(inst, prop, req.value)
 end
 
 SET.parent = function(req)
@@ -1372,20 +1678,175 @@ SET.tags = function(req)
 	return if #tags == 0 then "(none)" else table.concat(tags, ",")
 end
 
+-- What `create --like` does not copy: identity, placement and references.
+local LIKE_SKIP = {
+	Name = true, Parent = true, Archivable = true, CFrame = true, Position = true, Orientation = true,
+	Rotation = true, Size = true, PivotOffset = true, WorldPivot = true, Source = true,
+}
+
+-- Copy look and behaviour (writable properties, attributes, tags) from `src`.
+local function copyLook(dst, src)
+	for _, p in classMeta(src.ClassName).list do
+		if not p.ro and not LIKE_SKIP[p.n] and p.c ~= "Class" then
+			local ok, v = readProp(src, p.n)
+			if ok then
+				pcall(function()
+					(dst :: any)[p.n] = v
+				end)
+			end
+		end
+	end
+	for k, v in src:GetAttributes() do
+		dst:SetAttribute(k, v)
+	end
+	for _, t in CollectionService:GetTags(src) do
+		CollectionService:AddTag(dst, t)
+	end
+end
+
 local function create(req)
 	local segs = parsePath(req.path)
 	local last = segs[#segs]
-	if #segs < 2 or last.index then
+	if #segs < 2 or last.index or isWild(last) then
 		fail("usage", "create needs <ClassName> <parentPath>.<NewName>")
 	end
 	local parent = resolveSegs(segs, #segs - 1)
+	local like = if req.opts.like then resolve(req.opts.like) else nil
 	local ok, inst = pcall(Instance.new, req.className)
 	if not ok then
 		fail("bad_value", "cannot create class " .. req.className)
 	end
 	inst.Name = last.name
+	if like then
+		copyLook(inst, like)
+	end
 	assign(inst, "Parent", parent)
+	-- Name=Value pairs after the path, applied in order (after --like, so they win).
+	for _, kv in req.props or {} do
+		setProp(inst, kv.name, kv.value)
+	end
+	if inst:IsA("BasePart") then
+		return label(inst) .. " " .. boxText(inst.CFrame, inst.Size)
+	end
 	return label(inst)
+end
+
+------------------------------------------------------------------------------
+-- resize / split (BaseParts, along the part's own axes)
+------------------------------------------------------------------------------
+
+local LOCAL_AXES = { x = Vector3.xAxis, y = Vector3.yAxis, z = Vector3.zAxis }
+
+local function axisLength(size, a)
+	return if a == "x" then size.X elseif a == "y" then size.Y else size.Z
+end
+
+local function withAxisLength(size, a, len)
+	return Vector3.new(if a == "x" then len else size.X, if a == "y" then len else size.Y, if a == "z" then len else size.Z)
+end
+
+local function resizablePart(path)
+	local part = resolve(path)
+	if not part:IsA("BasePart") or part:IsA("Terrain") then
+		fail("bad_value", label(part) .. " is not a part")
+	elseif part:IsA("MeshPart") or part:IsA("PartOperation") then
+		fail("bad_value", label(part) .. " is a mesh or union; resizing would stretch it")
+	end
+	return part
+end
+
+-- Grow (or shrink, with a negative --by) one face; the opposite face stays put.
+local function resize(req)
+	local part = resizablePart(req.path)
+	local sign, a = string.match(string.lower(req.opts.face or ""), "^([%+%-])([xyz])$")
+	if not a then
+		fail("usage", "--face is +X, -X, +Y, -Y, +Z or -Z (the part's own axes; get bounds shows its rot)")
+	end
+	local by = tonumber(req.opts.by)
+	if not by then
+		fail("usage", "resize needs --by N (studs; negative shrinks)")
+	end
+	local cf, size = part.CFrame, part.Size
+	local len = axisLength(size, a) + by
+	if len < 0.001 then
+		fail("bad_value", "that would make the part " .. num(len) .. " studs long")
+	end
+	local s = if sign == "+" then 1 else -1
+	part.Size = withAxisLength(size, a, len)
+	part.CFrame = cf * CFrame.new(LOCAL_AXES[a] * (s * by / 2))
+	return boxText(part.CFrame, part.Size)
+end
+
+-- Cut a gap out of a part along one of its axes, leaving up to two parts.
+local function split(req)
+	local part = resizablePart(req.path)
+	local o = req.opts
+	local cf, size = part.CFrame, part.Size
+	local a = o.axis and string.lower(o.axis)
+	if a and not LOCAL_AXES[a] then
+		fail("usage", "--axis is x, y or z (the part's own axes)")
+	end
+	local g1, g2
+	if o.at then
+		local w = tonumber(o.width)
+		if not w or w <= 0 then
+			fail("usage", "--at needs --width W (studs)")
+		end
+		if not a then -- default: the part's longest axis
+			a = "x"
+			if size.Y > axisLength(size, a) then
+				a = "y"
+			end
+			if size.Z > axisLength(size, a) then
+				a = "z"
+			end
+		end
+		local n = numbers(o.at, { 3 }, "--at")
+		local t = (Vector3.new(n[1], n[2], n[3]) - cf.Position):Dot(cf:VectorToWorldSpace(LOCAL_AXES[a]))
+		g1, g2 = t - w / 2, t + w / 2
+	elseif o.gap then
+		if not a then
+			fail("usage", "--gap needs --axis x|y|z")
+		end
+		local n = numbers(o.gap, { 2 }, "--gap")
+		g1, g2 = math.min(n[1], n[2]), math.max(n[1], n[2])
+	else
+		fail("usage", "split needs --at x,y,z --width W, or --axis x|y|z --gap from,to (studs from the part's centre)")
+	end
+	local half = axisLength(size, a) / 2
+	g1, g2 = math.max(g1, -half), math.min(g2, half)
+	if g2 <= g1 then
+		fail("bad_value", string.format("the gap misses the part (its %s runs %s..%s from its centre)", a, num(-half), num(half)))
+	end
+	local pieces = {}
+	if g1 + half > 0.001 then
+		table.insert(pieces, { -half, g1 })
+	end
+	if half - g2 > 0.001 then
+		table.insert(pieces, { g2, half })
+	end
+	if #pieces == 0 then
+		fail("bad_value", "the gap covers the whole part; use destroy")
+	end
+	local parts = { part }
+	if #pieces == 2 then
+		local ok, copy = pcall(part.Clone, part)
+		if not ok or not copy then
+			fail("bad_value", label(part) .. " cannot be cloned (Archivable is false?)")
+		end
+		copy.Parent = part.Parent
+		parts[2] = copy
+	end
+	for i, piece in pieces do
+		local p = parts[i]
+		p.Size = withAxisLength(size, a, piece[2] - piece[1])
+		p.CFrame = cf * CFrame.new(LOCAL_AXES[a] * ((piece[1] + piece[2]) / 2))
+	end
+	local out = {}
+	for _, p in parts do
+		table.insert(out, label(p) .. " " .. boxText(p.CFrame, p.Size))
+	end
+	return table.concat(out, "\n")
 end
 
 local function checkMovable(inst)
@@ -1500,6 +1961,8 @@ local EXPANDS = {
 	["get property"] = "leaf", ["get attribute"] = "leaf", ["set property"] = "leaf", ["set attribute"] = "leaf",
 	["get allprops"] = "whole", ["get class"] = "whole", ["get tags"] = "whole", ["get bounds"] = "whole",
 	["get pivot"] = "whole", ["set parent"] = "whole", ["set tags"] = "whole",
+	["get children"] = "whole", ["get descendants"] = "whole", ["get summary"] = "whole",
+	["get project"] = "whole", ["resize"] = "whole",
 	["move"] = "outer", ["destroy"] = "outer", -- outer: skip matches inside other matches
 }
 
@@ -1597,6 +2060,10 @@ local function runOne(req)
 			fn, undoName = clone, "rbxtext clone"
 		elseif req.verb == "move" then
 			fn, undoName = move, "rbxtext move"
+		elseif req.verb == "resize" then
+			fn, undoName = resize, "rbxtext resize"
+		elseif req.verb == "split" then
+			fn, undoName = split, "rbxtext split"
 		elseif req.verb == "destroy" then
 			fn, undoName = destroy, "rbxtext destroy"
 		else
@@ -1643,21 +2110,29 @@ local function post(body)
 	})
 end
 
+local onTraffic = nil -- set by the traffic widget: called per request, returns a callback for its result
+
 local function handle(cmd)
 	local results = {}
 	for i, req in cmd.requests or {} do
+		local done = onTraffic and onTraffic(req)
 		results[i] = runOne(req)
+		if done then
+			pcall(done, results[i]) -- the log must never break a command
+		end
 	end
 	post({ id = cmd.id, ok = true, results = results })
 end
 
 local generation = 0
 local state = "starting"
+local onStateChanged = function() end -- set once the connection widget exists
 
 local function setState(new, msg)
 	if state ~= new then
 		state = new
 		print("[RbxText] " .. msg)
+		onStateChanged(new, msg)
 	end
 end
 
@@ -1677,7 +2152,7 @@ local function heartbeatLoop(myGen)
 			break
 		end
 		if ok and res.StatusCode == 409 then
-			setState("conflict", "another Studio window is using the bridge on port " .. port .. "; waiting")
+			setState("conflict", "another Studio window is using the bridge at " .. baseUrl .. "; waiting")
 		end
 		task.wait(HEARTBEAT_SECONDS)
 	end
@@ -1711,7 +2186,7 @@ local function runLoop(myGen)
 		elseif res.StatusCode == 204 then
 			setState("connected", "connected to " .. baseUrl)
 		elseif res.StatusCode == 409 then
-			setState("conflict", "another Studio window is using the bridge on port " .. port .. "; waiting")
+			setState("conflict", "another Studio window is using the bridge at " .. baseUrl .. "; waiting")
 			task.wait(HEARTBEAT_SECONDS)
 		else
 			task.wait(1)
@@ -1722,34 +2197,495 @@ end
 local function start()
 	generation += 1
 	state = "starting"
+	setState("connecting", "connecting to " .. baseUrl)
 	task.spawn(heartbeatLoop, generation)
 	task.spawn(runLoop, generation)
 end
 
-local toolbar = plugin:CreateToolbar("RbxText")
-local button = toolbar:CreateButton("RbxText", "Connect this place to the rbxtext CLI", "rbxassetid://139070735265955")
-button.ClickableWhenViewportHidden = true
-button:SetActive(enabled)
-
-button.Click:Connect(function()
-	enabled = not enabled
-	plugin:SetSetting("enabled", enabled)
-	button:SetActive(enabled)
+local function stop()
 	if enabled then
-		start()
-	else
 		generation += 1
 		sendDisconnect()
-		print("[RbxText] disconnected")
 	end
+	enabled = false
+	plugin:SetSetting("enabled", false)
+	setState("disconnected", "disconnected")
+end
+
+-- Points the plugin at a new bridge address and (re)connects to it.
+local function connectTo(newHost, newPort)
+	if enabled then
+		generation += 1
+		sendDisconnect() -- frees our slot on the old address before baseUrl changes
+	end
+	host, port = newHost, newPort
+	baseUrl = "http://" .. host .. ":" .. tostring(port)
+	plugin:SetSetting("host", host)
+	plugin:SetSetting("port", port)
+	enabled = true
+	plugin:SetSetting("enabled", true)
+	start()
+end
+
+-- UI helpers ---------------------------------------------------------------------
+-- Layout is in scale so the panels stretch with their widgets; text scales with
+-- them up to a cap. Sizes are 1.5x Studio's usual (15px text -> 23px cap).
+
+local studioTheme = settings().Studio.Theme
+local C = Enum.StudioStyleGuideColor
+local M = Enum.StudioStyleGuideModifier
+local TEXT_MAX = 23
+local SMALL_TEXT_MAX = 21
+
+local themed = {} -- { instance, property, StudioStyleGuideColor, modifier? }
+local themeHooks = {}
+
+local function theme(inst, prop, color, modifier)
+	table.insert(themed, { inst, prop, color, modifier })
+	inst[prop] = studioTheme:GetColor(color, modifier)
+end
+
+settings().Studio.ThemeChanged:Connect(function()
+	studioTheme = settings().Studio.Theme
+	for _, t in themed do
+		t[1][t[2]] = studioTheme:GetColor(t[3], t[4])
+	end
+	for _, hook in themeHooks do
+		hook()
+	end
+end)
+
+local function scaledText(inst, maxSize)
+	inst.TextScaled = true
+	local limit = Instance.new("UITextSizeConstraint")
+	limit.MaxTextSize = maxSize or TEXT_MAX
+	limit.MinTextSize = 8
+	limit.Parent = inst
+end
+
+local function pad(parent, x, y)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(x, 0)
+	p.PaddingRight = UDim.new(x, 0)
+	p.PaddingTop = UDim.new(y, 0)
+	p.PaddingBottom = UDim.new(y, 0)
+	p.Parent = parent
+	return p
+end
+
+local function makeRoot(parent)
+	local root = Instance.new("Frame")
+	root.Size = UDim2.fromScale(1, 1)
+	root.BorderSizePixel = 0
+	root.Parent = parent
+	theme(root, "BackgroundColor3", C.MainBackground)
+	pad(root, 0.03, 0.04)
+	return root
+end
+
+-- style: "primary", "secondary" or "disabled"
+local function paintButton(b, style)
+	b.AutoButtonColor = style ~= "disabled"
+	b.Active = style ~= "disabled"
+	if style == "primary" then
+		b.BackgroundColor3 = studioTheme:GetColor(C.DialogMainButton)
+		b.TextColor3 = studioTheme:GetColor(C.DialogMainButtonText)
+	elseif style == "disabled" then
+		b.BackgroundColor3 = studioTheme:GetColor(C.DialogButton, M.Disabled)
+		b.TextColor3 = studioTheme:GetColor(C.DimmedText)
+	else
+		b.BackgroundColor3 = studioTheme:GetColor(C.DialogButton)
+		b.TextColor3 = studioTheme:GetColor(C.DialogButtonText)
+	end
+	b.BorderColor3 = studioTheme:GetColor(C.DialogButtonBorder)
+	b:SetAttribute("style", style)
+end
+
+local function makeButton(parent, text, position, size, style)
+	local b = Instance.new("TextButton")
+	b.Position = position
+	b.Size = size
+	b.Font = Enum.Font.SourceSansSemibold
+	b.Text = text
+	b.Parent = parent
+	scaledText(b)
+	pad(b, 0.04, 0.12)
+	paintButton(b, style)
+	table.insert(themeHooks, function()
+		paintButton(b, b:GetAttribute("style"))
+	end)
+	return b
+end
+
+-- Connection widget ------------------------------------------------------------
+
+-- The content keeps this shape and never grows past it (text reaches its cap at
+-- this size); it sits centred in the widget, which can be any size.
+local CONTENT_SIZE = Vector2.new(390, 225)
+
+local widget = plugin:CreateDockWidgetPluginGui(
+	"RbxTextConnection",
+	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, CONTENT_SIZE.X, CONTENT_SIZE.Y, 260, 150)
+)
+widget.Name = "RbxTextConnection"
+widget.Title = "RbxText"
+
+local background = Instance.new("Frame")
+background.Size = UDim2.fromScale(1, 1)
+background.BorderSizePixel = 0
+background.Parent = widget
+theme(background, "BackgroundColor3", C.MainBackground)
+
+local root = Instance.new("Frame")
+root.Name = "Content"
+root.AnchorPoint = Vector2.new(0.5, 0.5)
+root.Position = UDim2.fromScale(0.5, 0.5)
+root.Size = UDim2.fromScale(1, 1)
+root.BackgroundTransparency = 1
+root.Parent = background
+pad(root, 0.03, 0.04)
+
+local aspect = Instance.new("UIAspectRatioConstraint")
+aspect.AspectRatio = CONTENT_SIZE.X / CONTENT_SIZE.Y
+aspect.Parent = root
+
+local maxSize = Instance.new("UISizeConstraint")
+maxSize.MaxSize = CONTENT_SIZE
+maxSize.Parent = root
+
+local layout = Instance.new("UIListLayout")
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Padding = UDim.new(0.04, 0)
+layout.Parent = root
+
+local ROW = 0.2 -- four rows + three gaps fill the padded panel
+
+local function field(order, labelText, value, placeholder)
+	local row = Instance.new("Frame")
+	row.LayoutOrder = order
+	row.Size = UDim2.fromScale(1, ROW)
+	row.BackgroundTransparency = 1
+	row.Parent = root
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.fromScale(0.3, 1)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.SourceSans
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Text = labelText
+	lbl.Parent = row
+	scaledText(lbl)
+	pad(lbl, 0, 0.12)
+	theme(lbl, "TextColor3", C.MainText)
+
+	local box = Instance.new("TextBox")
+	box.Position = UDim2.fromScale(0.32, 0)
+	box.Size = UDim2.fromScale(0.68, 1)
+	box.Font = Enum.Font.SourceSans
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.ClearTextOnFocus = false
+	box.Text = value
+	box.PlaceholderText = placeholder
+	box.Parent = row
+	scaledText(box)
+	pad(box, 0.03, 0.12)
+	theme(box, "BackgroundColor3", C.InputFieldBackground)
+	theme(box, "BorderColor3", C.InputFieldBorder)
+	theme(box, "TextColor3", C.MainText)
+	theme(box, "PlaceholderColor3", C.DimmedText)
+	return box
+end
+
+local hostBox = field(1, "IP address", host, DEFAULT_HOST)
+local portBox = field(2, "Port", tostring(port), tostring(DEFAULT_PORT))
+
+local buttonRow = Instance.new("Frame")
+buttonRow.LayoutOrder = 3
+buttonRow.Size = UDim2.fromScale(1, ROW)
+buttonRow.BackgroundTransparency = 1
+buttonRow.Parent = root
+
+-- One button: Connect -> greyed "Connecting..." until the bridge answers -> Disconnect.
+local actionButton = makeButton(buttonRow, "Connect", UDim2.fromScale(0, 0), UDim2.fromScale(0.6, 1), "primary")
+-- Opens and closes the traffic widget (wired up once that widget exists).
+local trafficButton = makeButton(buttonRow, "Show traffic", UDim2.fromScale(0.63, 0), UDim2.fromScale(0.37, 1), "secondary")
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.LayoutOrder = 4
+statusLabel.Size = UDim2.fromScale(1, ROW)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Font = Enum.Font.SourceSans
+statusLabel.TextWrapped = true
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.Parent = root
+scaledText(statusLabel, SMALL_TEXT_MAX)
+
+local STATUS_COLORS = {
+	connected = Color3.fromRGB(64, 180, 90),
+	connecting = Color3.fromRGB(220, 170, 50),
+	conflict = Color3.fromRGB(220, 170, 50),
+	offline = Color3.fromRGB(220, 80, 70),
+	error = Color3.fromRGB(220, 80, 70),
+}
+
+local statusKind, statusMsg = "disconnected", "not connected"
+
+local function showStatus(kind, msg)
+	statusKind, statusMsg = kind, msg
+	statusLabel.Text = msg:sub(1, 1):upper() .. msg:sub(2)
+	statusLabel.TextColor3 = STATUS_COLORS[kind] or studioTheme:GetColor(C.DimmedText)
+	if state == "connected" then
+		actionButton.Text = "Disconnect"
+		paintButton(actionButton, "secondary")
+	elseif enabled then
+		actionButton.Text = "Connecting..."
+		paintButton(actionButton, "disabled")
+	else
+		actionButton.Text = "Connect"
+		paintButton(actionButton, "primary")
+	end
+end
+
+onStateChanged = showStatus
+table.insert(themeHooks, function()
+	showStatus(statusKind, statusMsg)
+end)
+
+-- Accepts "host", "host:port" or a pasted "http://host:port/" in the IP field.
+local function readAddress()
+	local h = hostBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+	h = h:gsub("^%a+://", ""):gsub("/.*$", "")
+	local p = portBox.Text:gsub("%s", "")
+	local inlineHost, inlinePort = h:match("^([^:]+):(%d+)$")
+	if inlineHost then
+		h, p = inlineHost, inlinePort
+	end
+	if h == "" then
+		h = DEFAULT_HOST
+	end
+	if h:find("[^%w%.%-]") then
+		return nil, "IP address can only contain letters, digits, dots and dashes"
+	end
+	if p == "" then
+		p = tostring(DEFAULT_PORT)
+	end
+	local n = tonumber(p)
+	if not n or n % 1 ~= 0 or n < 1 or n > 65535 then
+		return nil, "port must be a whole number from 1 to 65535"
+	end
+	return h, n
+end
+
+local function onConnect()
+	local h, p = readAddress()
+	if not h then
+		showStatus("error", p)
+		return
+	end
+	hostBox.Text = h
+	portBox.Text = tostring(p)
+	connectTo(h, p)
+end
+
+actionButton.Activated:Connect(function()
+	if state == "connected" then
+		stop()
+	elseif not enabled then
+		onConnect()
+	end -- greyed while connecting
+end)
+
+-- Enter in a field connects, or retargets an attempt that is still connecting.
+local function onFieldEnter(enterPressed)
+	if enterPressed and state ~= "connected" then
+		onConnect()
+	end
+end
+hostBox.FocusLost:Connect(onFieldEnter)
+portBox.FocusLost:Connect(onFieldEnter)
+
+-- Traffic widget -----------------------------------------------------------------
+
+local TRAFFIC_MAX_ENTRIES = 200
+local OUTPUT_PREVIEW = 100
+
+local trafficWidget = plugin:CreateDockWidgetPluginGui(
+	"RbxTextTraffic",
+	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 600, 450, 360, 240)
+)
+trafficWidget.Name = "RbxTextTraffic"
+trafficWidget.Title = "RbxText Traffic"
+
+local trafficRoot = makeRoot(trafficWidget)
+
+local trafficHeader = Instance.new("Frame")
+trafficHeader.Size = UDim2.fromScale(1, 0.1)
+trafficHeader.BackgroundTransparency = 1
+trafficHeader.Parent = trafficRoot
+
+local trafficCount = Instance.new("TextLabel")
+trafficCount.Size = UDim2.fromScale(0.75, 1)
+trafficCount.BackgroundTransparency = 1
+trafficCount.Font = Enum.Font.SourceSans
+trafficCount.TextXAlignment = Enum.TextXAlignment.Left
+trafficCount.Text = "No commands yet"
+trafficCount.Parent = trafficHeader
+scaledText(trafficCount)
+theme(trafficCount, "TextColor3", C.DimmedText)
+
+local clearButton = makeButton(trafficHeader, "Clear", UDim2.fromScale(0.8, 0), UDim2.fromScale(0.2, 1), "secondary")
+
+local list = Instance.new("ScrollingFrame")
+list.Position = UDim2.fromScale(0, 0.13)
+list.Size = UDim2.fromScale(1, 0.87)
+list.CanvasSize = UDim2.fromScale(0, 0)
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.ScrollingDirection = Enum.ScrollingDirection.Y
+list.ScrollBarThickness = 9
+list.Parent = trafficRoot
+theme(list, "BackgroundColor3", C.InputFieldBackground)
+theme(list, "BorderColor3", C.InputFieldBorder)
+theme(list, "ScrollBarImageColor3", C.ScrollBar)
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Padding = UDim.new(0, 6)
+listLayout.Parent = list
+pad(list, 0.015, 0.01)
+
+local entryCount = 0
+local seq = 0
+
+local function preview(text)
+	text = tostring(text or ""):gsub("%s+$", "")
+	if #text > OUTPUT_PREVIEW then
+		return text:sub(1, OUTPUT_PREVIEW) .. "..."
+	end
+	return text
+end
+
+-- Entry text inside the scrolling list keeps a fixed size: AutomaticCanvasSize
+-- measures in pixels, so scaled heights there would size against themselves.
+local function entryLabel(parent, order, font)
+	local lbl = Instance.new("TextLabel")
+	lbl.LayoutOrder = order
+	lbl.Size = UDim2.fromScale(1, 0)
+	lbl.AutomaticSize = Enum.AutomaticSize.Y
+	lbl.BackgroundTransparency = 1
+	lbl.Font = font
+	lbl.TextSize = SMALL_TEXT_MAX
+	lbl.TextWrapped = true
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.TextYAlignment = Enum.TextYAlignment.Top
+	lbl.Parent = parent
+	return lbl
+end
+
+local function addTraffic(req)
+	local atBottom = list.CanvasPosition.Y >= list.AbsoluteCanvasSize.Y - list.AbsoluteWindowSize.Y - 4
+
+	seq += 1
+	entryCount += 1
+	trafficCount.Text = entryCount .. (entryCount == 1 and " command" or " commands")
+
+	local entry = Instance.new("Frame")
+	entry.LayoutOrder = seq
+	entry.Size = UDim2.fromScale(1, 0)
+	entry.AutomaticSize = Enum.AutomaticSize.Y
+	entry.BackgroundTransparency = 1
+	entry.Parent = list
+	local entryLayout = Instance.new("UIListLayout")
+	entryLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	entryLayout.Parent = entry
+
+	local cmdLabel = entryLabel(entry, 1, Enum.Font.Code)
+	cmdLabel.Text = os.date("%H:%M:%S") .. "  > " .. tostring(req.line or req.verb or "?")
+	cmdLabel.TextColor3 = studioTheme:GetColor(C.MainText)
+
+	local outLabel = entryLabel(entry, 2, Enum.Font.Code)
+	outLabel.Text = "  running..."
+	outLabel.TextColor3 = studioTheme:GetColor(C.DimmedText)
+
+	local children = list:GetChildren()
+	if entryCount > TRAFFIC_MAX_ENTRIES then
+		local oldest
+		for _, c in children do
+			if c:IsA("Frame") and (not oldest or c.LayoutOrder < oldest.LayoutOrder) then
+				oldest = c
+			end
+		end
+		if oldest then
+			oldest:Destroy()
+			entryCount -= 1
+		end
+	end
+
+	if atBottom then
+		task.defer(function()
+			list.CanvasPosition = Vector2.new(0, math.max(0, list.AbsoluteCanvasSize.Y - list.AbsoluteWindowSize.Y))
+		end)
+	end
+
+	return function(result)
+		if result.ok then
+			local text = preview(result.text)
+			outLabel.Text = "  " .. (text == "" and "(no output)" or text)
+			outLabel.TextColor3 = studioTheme:GetColor(C.DimmedText)
+		else
+			outLabel.Text = "  ! " .. preview(result.error)
+			outLabel.TextColor3 = STATUS_COLORS.error
+		end
+	end
+end
+
+onTraffic = function(req)
+	local ok, done = pcall(addTraffic, req)
+	return ok and done or nil
+end
+
+local function syncTrafficButton()
+	trafficButton.Text = trafficWidget.Enabled and "Hide traffic" or "Show traffic"
+end
+syncTrafficButton()
+trafficButton.Activated:Connect(function()
+	trafficWidget.Enabled = not trafficWidget.Enabled
+end)
+trafficWidget:GetPropertyChangedSignal("Enabled"):Connect(syncTrafficButton)
+
+clearButton.Activated:Connect(function()
+	for _, c in list:GetChildren() do
+		if c:IsA("Frame") then
+			c:Destroy()
+		end
+	end
+	entryCount = 0
+	trafficCount.Text = "No commands yet"
+end)
+
+-- Toolbar button toggles the connection widget ------------------------------
+
+local toolbar = plugin:CreateToolbar("RbxText")
+local button = toolbar:CreateButton("RbxText", "Show the rbxtext connection settings", "rbxassetid://139070735265955")
+button.ClickableWhenViewportHidden = true
+button:SetActive(widget.Enabled)
+button.Click:Connect(function()
+	widget.Enabled = not widget.Enabled
+end)
+widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+	button:SetActive(widget.Enabled)
 end)
 
 -- Best effort: Studio may exit before this request is sent; the heartbeat timeout covers that.
 plugin.Unloading:Connect(function()
 	generation += 1
-	sendDisconnect()
+	if enabled then
+		sendDisconnect()
+	end
 end)
 
 if enabled then
 	start()
+else
+	state = "disconnected"
+	showStatus("disconnected", "not connected")
 end

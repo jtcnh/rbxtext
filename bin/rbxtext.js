@@ -19,7 +19,8 @@ READ
   get allprops    <path> [--all]     non-default properties, @attributes, #Tags
                                      (--all: every property, read-only marked (ro))
   get children    <path> [--expand]  one line per child; same-named siblings
-                                     collapse to Name[*]<Class> xN (--expand: one each)
+                                     collapse to Name[*]<Class> xN (--expand: one each);
+                                     default-named models/folders get a (what it is) hint
   get descendants <path> [--depth N] [--limit N] [--class C] [--name S] [--expand]
   get parent      <path>
   get class       <path>
@@ -29,8 +30,12 @@ READ
   get source      <path> [--lines A-B]   script source with line numbers
   get bounds      <path>             position/size/rotation (models, parts, folders)
   get pivot       <path>             pivot CFrame of a model or part
-  get near <path|x,y,z> [--radius R] [--size x,y,z] [--limit N]
-                                     what is in or around a box: overlaps/touches/gap
+  get near <path|x,y,z> [--size x,y,z] [--rot rx,ry,rz] [--radius R] [--limit N]
+           [--exact] [--parts]       is a box clear? first line says "clear" or "N overlaps";
+                                     --exact tests real rotated boxes, --parts lists each part
+  get view                           Studio camera: world axes of screen right/up, ground
+                                     point under the view centre, px per stud
+  get project     <path|x,y,z>       where it is on screen: u,v (0..1 from top-left), px
   get summary     <path>             descendant count by class
   get selection                      what is selected in Studio
 
@@ -39,22 +44,30 @@ WRITE (each is one undo step in Studio)
   set parent    <path> <newParentPath>
   set attribute <path>.<Attr> <value> [--type T]   value nil removes it
   set tags      <path> <a,b,c>               replaces all tags ("" clears)
-  create  <ClassName> <path>                 path ends with the new name
+  create  <ClassName> <path> [Prop=Value ...] [--like <path>]
+                                             path ends with the new name; --like copies look,
+                                             behaviour, attributes and tags; Prop=Value win
   clone   <path> [<newParentPath>] [--name N] [--by dx,dy,dz | --to x,y,z[,rx,ry,rz]]
   move    <path> --by dx,dy,dz | --to x,y,z[,rx,ry,rz]   pivot-move; --to x,y,z keeps rotation
+  resize  <path> --face +X|-X|+Y|-Y|+Z|-Z --by N   grow one face (negative shrinks);
+                                             the opposite face stays put (part's own axes)
+  split   <path> --at x,y,z --width W [--axis x|y|z]  cut a gap centred on a world point
+  split   <path> --axis x|y|z --gap A,B      cut from A to B studs from the part's centre
   destroy <path>
 
-  batch                                      run one command per stdin line
+  batch [--strict]                           run one command per stdin line; failures print
+                                             "! error" inline and exit 0 (--strict: exit non-zero)
 
 PATHS  game.Workspace.Map.Spawn   (absolute from game)
   Name[n]   n-th child with that name (1-based); shown when siblings share a name
   "a b"     quote names with spaces, dots or brackets: 'game.Workspace."Body Colors"'
 WILDCARDS  Name[*] every child called Name   * every child   ** any depth
-  for get property/attribute/allprops/class/tags/bounds/pivot, set, move, destroy;
+  for get property/attribute/allprops/class/tags/bounds/pivot/project/children/
+  descendants/summary, set, move, resize, destroy;
   narrow with --class C / --name S. A wildcard write is one undo step: all or nothing.
 LISTINGS  game.Workspace.Map<Model> +12      <ClassName>, +N = child count, xN = instances
 VALUES  same text in get and set: 1,2,3 (Vector3)  #ff8000 (Color3)  Plastic (enum)
-  x,y,z[,rx,ry,rz] (CFrame, degrees)  game.Workspace.Part (instance)  nil
+  x,y,z[,rx,ry,rz] (CFrame, degrees in (-180,180])  game.Workspace.Part (instance)  nil
 
 BRIDGE  serve | stop | status | install-plugin    (get/set start the bridge if needed)
   --port N (default ${DEFAULT_PORT}, or RBXTEXT_PORT)   --timeout S (default 60)
@@ -67,11 +80,13 @@ const EXIT = { usage: 1, error: 1, not_connected: 2, not_found: 3, ambiguous: 4,
 const GET_MODES = new Set([
   "property", "allprops", "children", "descendants", "parent", "class",
   "attribute", "attributes", "tags", "source", "bounds", "pivot", "near", "summary", "selection",
+  "view", "project",
 ]);
 const SET_MODES = new Set(["property", "parent", "attribute", "tags"]);
-const REQ_OPTS = ["depth", "limit", "class", "name", "lines", "type", "by", "to", "radius", "size"];
+const REQ_OPTS = ["depth", "limit", "class", "name", "lines", "type", "by", "to", "radius", "size", "rot", "axis", "gap", "at", "width", "face", "like"];
+const REQ_BOOLS = ["all", "expand", "exact", "parts"];
 const VALUE_FLAGS = new Set([...REQ_OPTS, "port", "timeout"]);
-const BOOL_FLAGS = new Set(["all", "expand", "help"]);
+const BOOL_FLAGS = new Set([...REQ_BOOLS, "strict", "help"]);
 
 class UsageError extends Error {}
 
@@ -116,14 +131,13 @@ function buildRequest(pos, opts, rest, line) {
   const [verb, a, b] = pos;
   const req = { verb, line, opts: {} };
   for (const k of REQ_OPTS) if (opts[k] !== undefined) req.opts[k] = opts[k];
-  if (opts.all) req.opts.all = true;
-  if (opts.expand) req.opts.expand = true;
+  for (const k of REQ_BOOLS) if (opts[k]) req.opts[k] = true;
 
   switch (verb) {
     case "get":
       if (!GET_MODES.has(a)) throw new UsageError(`unknown get mode '${a ?? ""}'`);
       req.mode = a;
-      if (a !== "selection") req.path = need(b, "path");
+      if (a !== "selection" && a !== "view") req.path = need(b, "path");
       break;
     case "set":
       if (!SET_MODES.has(a)) throw new UsageError(`'${a ?? ""}' cannot be set (settable: ${[...SET_MODES].join(", ")})`);
@@ -135,6 +149,20 @@ function buildRequest(pos, opts, rest, line) {
     case "create":
       req.className = need(a, "ClassName");
       req.path = need(b, "path for the new instance");
+      req.props = pos.slice(3).map((t) => {
+        const eq = t.indexOf("=");
+        if (eq <= 0) throw new UsageError(`expected Prop=Value after the path, got '${t}'`);
+        return { name: t.slice(0, eq), value: stripOuterQuotes(t.slice(eq + 1)) };
+      });
+      break;
+    case "resize":
+      req.path = need(a, "path");
+      if (!/^[+-][xyz]$/i.test(opts.face ?? "")) throw new UsageError("resize needs --face +X|-X|+Y|-Y|+Z|-Z");
+      if (!Number.isFinite(Number(opts.by))) throw new UsageError("resize needs --by N (studs)");
+      break;
+    case "split":
+      req.path = need(a, "path");
+      if (opts.at === undefined && opts.gap === undefined) throw new UsageError("split needs --at x,y,z --width W, or --axis x|y|z --gap A,B");
       break;
     case "clone":
       req.path = need(a, "path");
@@ -325,7 +353,7 @@ async function main() {
           if (r.text) process.stdout.write(r.text + "\n");
         } else {
           process.stdout.write(`! ${r.error}\n`);
-          if (exit === 0) exit = EXIT[r.code] ?? 1;
+          if (opts.strict && exit === 0) exit = EXIT[r.code] ?? 1;
         }
       });
       process.exit(exit);

@@ -64,12 +64,16 @@ rbxtext get allprops    <path>                 # non-default props, @attrs, #Tag
 rbxtext get property    <path>.<Prop>
 rbxtext get source      <path> --lines 40-90
 rbxtext get bounds      <path>                 # pos/size of a part, model or folder
-rbxtext get near        <path | x,y,z> [--radius R] [--size x,y,z]   # what's there / is it free
+rbxtext get near        <path | x,y,z> --size x,y,z --exact --parts   # "clear" or what's in the way
+rbxtext get view                               # camera: which world axis is screen up/right
+rbxtext get project     <path[*] | x,y,z>      # where things are on screen (u,v 0..1)
 rbxtext get selection
 rbxtext set property    <path>.<Prop> <value>
-rbxtext create <Class> <parent>.<NewName>
+rbxtext create <Class> <parent>.<NewName> Size=4,1,2 CFrame=0,5,0 Anchored=true [--like <path>]
 rbxtext clone <path> [<newParent>] [--name N] [--by dx,dy,dz | --to x,y,z]
 rbxtext move  <path> --by dx,dy,dz | --to x,y,z[,rx,ry,rz]
+rbxtext resize <part> --face +Z --by 10        # grow one face, opposite face fixed
+rbxtext split  <part> --at x,y,z --width 20     # cut a gap (e.g. a gate in a wall)
 rbxtext destroy <path>                         # undoable (Parent=nil)
 ```
 
@@ -80,14 +84,26 @@ Wildcards change many instances in one command and one undo step:
 Full list, flags and output formats: [reference/commands.md](reference/commands.md).
 Value syntax per type: [reference/values.md](reference/values.md).
 
+## Matching a screenshot or "what I'm looking at"
+
+Don't guess a screenshot's orientation from landmarks. Ask the user to keep the
+Studio view where the screenshot was taken, then:
+
+- `get view` says which world axes the image's top and right point along, the
+  ground point under the centre and the px-per-stud scale.
+- `get project game.Workspace.Thing[*]` gives each instance's screen position
+  (`u,v` 0..1 from the top-left) and extent: match blobs by position, not by maths.
+- If it reports `offscreen`, the view has moved since the screenshot: say so.
+
 ## Rules that save round trips
 
 - **Batch** anything over two commands - one call, one Studio round trip:
   `"get class X`nget allprops X`nget children X" | rbxtext batch`
-  Each result is prefixed `> command`; failures print `! error` and the rest still run.
+  Each result is prefixed `> command`; failures print `! error` and the rest still
+  run; the batch exits 0 (scan for `!`), or non-zero with `--strict`.
 - Prefer one wildcard command over a line per instance (`Fruit[*]`, `*`, `**` + `--class`).
 - Move models with `move` / `clone --by`, never part by part.
-- Check a spot with `get near` before placing something there.
+- Check a spot with `get near ... --exact` before placing something there.
 - Paths are absolute from `game`. `Name[n]` picks the n-th same-named sibling;
   quote names with spaces/dots: `'game.Workspace."Body Colors"'`.
 - Exit 4 (ambiguous) -> use the `[n]` index the error suggests, or `[*]` for all.
