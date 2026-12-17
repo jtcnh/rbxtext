@@ -2,11 +2,11 @@
 
 # rbxtext
 
-Read and edit the place open in Roblox Studio from the command line, with terse
-plain-text output meant for coding agents (low token use, few round trips).
+Read and edit places open in Roblox Studio from the command line. 
+Using terse plain-text output meant for coding agents.
 
 ```
-rbxtext (any number of terminals) ──HTTP──▶ bridge (127.0.0.1:7878) ◀──long-poll── RbxText plugin (one Studio)
+rbxtext ──HTTP──▶ bridge ◀──long-poll── RbxText plugin
 ```
 
 Studio plugins can't accept connections, so the plugin long-polls the bridge.
