@@ -8,7 +8,8 @@ local Selection = game:GetService("Selection")
 local CollectionService = game:GetService("CollectionService")
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 
-local VERSION = "0.2.0"
+local VERSION = "0.4.0"
+local HEARTBEAT_SECONDS = 2 -- the bridge drops the session after ~8s of silence
 local DEFAULT_PORT = 7878
 local LIST_LIMIT = 2000
 local STRING_PREVIEW = 200
@@ -104,8 +105,9 @@ local function parsePath(path)
 		fail("usage", "empty path")
 	end
 	while i <= n do
-		local name, index
+		local name, index, quoted, all
 		if string.sub(path, i, i) == '"' then
+			quoted = true
 			local buf = {}
 			i += 1
 			while true do
@@ -139,15 +141,25 @@ local function parsePath(path)
 				fail("usage", "empty name in path: " .. path)
 			end
 		end
+		local deep = not quoted and name == "**"
+		local any = not quoted and name == "*"
 		if string.sub(path, i, i) == "[" then
 			local close = string.find(path, "]", i, true)
-			index = close and tonumber(string.sub(path, i + 1, close - 1))
-			if not index or index < 1 then
-				fail("usage", "bad [index] in path: " .. path)
+			local inner = close and string.sub(path, i + 1, close - 1)
+			if inner == "*" then
+				all = true
+			else
+				index = inner and tonumber(inner)
+				if not index or index < 1 then
+					fail("usage", "bad [index] in path: " .. path)
+				end
+			end
+			if deep or any then
+				fail("usage", "* and ** take no [index]: " .. path)
 			end
 			i = close + 1
 		end
-		table.insert(segs, { name = name, index = index })
+		table.insert(segs, { name = name, index = index, all = all, deep = deep, any = any })
 		if i <= n then
 			if string.sub(path, i, i) ~= "." then
 				fail("usage", "expected '.' at position " .. i .. " in path: " .. path)
@@ -161,7 +173,25 @@ local function parsePath(path)
 	return segs
 end
 
+local function isWild(seg)
+	return seg.all or seg.deep or seg.any
+end
+
+local function hasWildcard(segs, count)
+	for k = 1, count or #segs do
+		if isWild(segs[k]) then
+			return true
+		end
+	end
+	return false
+end
+
+local WILDCARD_HINT = "wildcards (*, **, Name[*]) work with get property/attribute/allprops/class/tags/bounds/pivot, set, move and destroy"
+
 local function resolveSegs(segs, count)
+	if hasWildcard(segs, count) then
+		fail("usage", "this command takes one instance; " .. WILDCARD_HINT)
+	end
 	local cur = game
 	local start = 1
 	if segs[1] and segs[1].name == "game" and not segs[1].index then
@@ -203,11 +233,83 @@ local function resolve(path)
 	return resolveSegs(segs, #segs)
 end
 
+-- Every instance a wildcard path matches. In a wildcard path a plain Name matches
+-- every child called Name (no ambiguity error); `*` is every child; `**` is zero
+-- or more levels (as the last segment: every descendant).
+local function resolveAll(segs, count, pathText)
+	local start = 1
+	if segs[1] and segs[1].name == "game" and not segs[1].index and not isWild(segs[1]) then
+		start = 2
+	end
+	local current = { game }
+	for k = start, count do
+		local seg = segs[k]
+		local nextList, seen = {}, {}
+		local function add(x)
+			if not seen[x] then
+				seen[x] = true
+				table.insert(nextList, x)
+			end
+		end
+		for _, inst in current do
+			if seg.deep then
+				if k < count then
+					add(inst)
+				end
+				for _, d in inst:GetDescendants() do
+					add(d)
+				end
+			elseif seg.any then
+				for _, c in inst:GetChildren() do
+					add(c)
+				end
+			else
+				local total = 0
+				for _, c in inst:GetChildren() do
+					if c.Name == seg.name then
+						total += 1
+						if seg.index == nil or total == seg.index then
+							add(c)
+						end
+					end
+				end
+				if total == 0 and inst == game and not seg.index then
+					local ok, svc = pcall(game.GetService, game, seg.name)
+					if ok and svc then
+						add(svc)
+					end
+				end
+			end
+		end
+		current = nextList
+		if #current == 0 then
+			fail("not_found", "no instances match " .. pathText)
+		end
+	end
+	return current
+end
+
+-- --class (IsA) and --name (case-insensitive substring) filters.
+local function filterInstances(list, opts)
+	local class = opts.class
+	local needle = opts.name and string.lower(opts.name)
+	if not class and not needle then
+		return list
+	end
+	local out = {}
+	for _, inst in list do
+		if (class == nil or inst:IsA(class)) and (needle == nil or string.find(string.lower(inst.Name), needle, 1, true)) then
+			table.insert(out, inst)
+		end
+	end
+	return out
+end
+
 -- For <path>.<Name> forms: returns the instance and the trailing name.
 local function resolveLeaf(path, what)
 	local segs = parsePath(path)
 	local last = segs[#segs]
-	if #segs < 2 or last.index then
+	if #segs < 2 or last.index or isWild(last) then
 		fail("usage", string.format("expected <path>.<%s>, got %s", what, path))
 	end
 	return resolveSegs(segs, #segs - 1), last.name
@@ -739,12 +841,68 @@ local function childLine(path, inst)
 	return path .. "<" .. inst.ClassName .. ">" .. (if n > 0 then " +" .. n else "")
 end
 
+-- Collapsed listings: same-named siblings become one line `Name[*]<Class> xN`, and
+-- their children are listed once, merged (`Name[*].Child<Class> xN`). Every path
+-- printed is a valid (wildcard) path. --expand lists each instance instead.
+
+-- Children of all `members`, grouped by name in first-seen order.
+local function childGroups(members, basePath)
+	local order, byName, dup = {}, {}, {}
+	for _, m in members do
+		local per = {}
+		for _, c in m:GetChildren() do
+			local n = c.Name
+			per[n] = (per[n] or 0) + 1
+			if per[n] > 1 then
+				dup[n] = true
+			end
+			local g = byName[n]
+			if not g then
+				g = { name = n, insts = {} }
+				byName[n] = g
+				table.insert(order, g)
+			end
+			table.insert(g.insts, c)
+		end
+	end
+	for _, g in order do
+		g.path = basePath .. "." .. quoteName(g.name) .. (if dup[g.name] then "[*]" else "")
+	end
+	return order
+end
+
+local function groupLine(path, insts, withChildren)
+	local classes, seen = {}, {}
+	local kids = 0
+	for _, i in insts do
+		if not seen[i.ClassName] then
+			seen[i.ClassName] = true
+			table.insert(classes, i.ClassName)
+		end
+		kids += #i:GetChildren()
+	end
+	local s = path .. "<" .. table.concat(classes, "|") .. ">"
+	if #insts > 1 then
+		s ..= " x" .. #insts
+	end
+	if withChildren and kids > 0 then
+		s ..= " +" .. kids
+	end
+	return s
+end
+
 GET.children = function(req)
 	local inst = resolve(req.path)
 	local base = pathOf(inst)
 	local out = {}
-	for _, pair in childSegments(inst) do
-		table.insert(out, childLine(base .. "." .. pair[2], pair[1]))
+	if req.opts.expand then
+		for _, pair in childSegments(inst) do
+			table.insert(out, childLine(base .. "." .. pair[2], pair[1]))
+		end
+	else
+		for _, g in childGroups({ inst }, base) do
+			table.insert(out, groupLine(g.path, g.insts, true))
+		end
 	end
 	return if #out == 0 then "(none)" else table.concat(out, "\n")
 end
@@ -759,28 +917,45 @@ GET.descendants = function(req)
 	local out = {}
 	local extra = 0
 
+	local function emit(line)
+		if #out < limit then
+			table.insert(out, line)
+		else
+			extra += 1
+		end
+	end
+
 	local function walk(inst, path, depth)
 		for _, pair in childSegments(inst) do
 			local c, p = pair[1], path .. "." .. pair[2]
 			local match = (class == nil or c:IsA(class))
 				and (needle == nil or string.find(string.lower(c.Name), needle, 1, true) ~= nil)
 			if match then
-				if #out < limit then
-					if depth >= maxDepth then
-						table.insert(out, childLine(p, c))
-					else
-						table.insert(out, p .. "<" .. c.ClassName .. ">")
-					end
-				else
-					extra += 1
-				end
+				emit(if depth >= maxDepth then childLine(p, c) else p .. "<" .. c.ClassName .. ">")
 			end
 			if depth < maxDepth then
 				walk(c, p, depth + 1)
 			end
 		end
 	end
-	walk(root, pathOf(root), 1)
+
+	local function walkGroups(members, path, depth)
+		for _, g in childGroups(members, path) do
+			local matching = filterInstances(g.insts, o)
+			if #matching > 0 then
+				emit(groupLine(g.path, matching, depth >= maxDepth))
+			end
+			if depth < maxDepth then
+				walkGroups(g.insts, g.path, depth + 1)
+			end
+		end
+	end
+
+	if o.expand then
+		walk(root, pathOf(root), 1)
+	else
+		walkGroups({ root }, pathOf(root), 1)
+	end
 	if extra > 0 then
 		table.insert(out, string.format("... %d more (raise --limit or narrow with --depth/--class/--name)", extra))
 	end
@@ -849,6 +1024,52 @@ local function boxText(cf, size)
 	return s
 end
 
+-- World-aligned box of an oriented box.
+local function aabb(cf, size)
+	local sz = size / 2
+	local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+	local half = Vector3.new(
+		math.abs(r00) * sz.X + math.abs(r01) * sz.Y + math.abs(r02) * sz.Z,
+		math.abs(r10) * sz.X + math.abs(r11) * sz.Y + math.abs(r12) * sz.Z,
+		math.abs(r20) * sz.X + math.abs(r21) * sz.Y + math.abs(r22) * sz.Z
+	)
+	return cf.Position - half, cf.Position + half
+end
+
+-- World-aligned box around every BasePart under `inst`; returns min, max, count.
+local function partsAabb(inst)
+	local minV, maxV, count = nil, nil, 0
+	for _, d in inst:GetDescendants() do
+		if d:IsA("BasePart") and not d:IsA("Terrain") then
+			count += 1
+			local lo, hi = aabb(d.CFrame, d.Size)
+			minV = if minV then minV:Min(lo) else lo
+			maxV = if maxV then maxV:Max(hi) else hi
+		end
+	end
+	return minV, maxV, count
+end
+
+-- World-aligned box of any instance (part, model, attachment or container); nil if it has no extent.
+local function instanceAabb(inst)
+	if inst:IsA("BasePart") then
+		return aabb(inst.CFrame, inst.Size)
+	elseif inst:IsA("Model") then
+		local ok, cf, size = pcall(inst.GetBoundingBox, inst)
+		if ok then
+			return aabb(cf, size)
+		end
+		return nil
+	elseif inst:IsA("Attachment") then
+		return inst.WorldPosition, inst.WorldPosition
+	end
+	local lo, hi, count = partsAabb(inst)
+	if count == 0 then
+		return nil
+	end
+	return lo, hi
+end
+
 GET.bounds = function(req)
 	local inst = resolve(req.path)
 	if inst:IsA("BasePart") then
@@ -865,26 +1086,125 @@ GET.bounds = function(req)
 		return "pos=" .. vec(inst.CFrame.Position) .. " look=" .. vec(inst.CFrame.LookVector)
 	end
 	-- Anything else: world-aligned box around all BasePart descendants.
-	local minV, maxV, count = nil, nil, 0
-	for _, d in inst:GetDescendants() do
-		if d:IsA("BasePart") then
-			count += 1
-			local cf, sz = d.CFrame, d.Size / 2
-			local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
-			local half = Vector3.new(
-				math.abs(r00) * sz.X + math.abs(r01) * sz.Y + math.abs(r02) * sz.Z,
-				math.abs(r10) * sz.X + math.abs(r11) * sz.Y + math.abs(r12) * sz.Z,
-				math.abs(r20) * sz.X + math.abs(r21) * sz.Y + math.abs(r22) * sz.Z
-			)
-			local lo, hi = cf.Position - half, cf.Position + half
-			minV = if minV then minV:Min(lo) else lo
-			maxV = if maxV then maxV:Max(hi) else hi
-		end
-	end
+	local minV, maxV, count = partsAabb(inst)
 	if count == 0 then
 		return "(no parts)"
 	end
 	return "pos=" .. vec((minV + maxV) / 2) .. " size=" .. vec(maxV - minV) .. " parts=" .. count
+end
+
+GET.pivot = function(req)
+	local inst = resolve(req.path)
+	if not inst:IsA("PVInstance") then
+		fail("bad_value", label(inst) .. " has no pivot (only models and parts do)")
+	end
+	return fmt(inst:GetPivot(), false)
+end
+
+local function boxGap(alo, ahi, blo, bhi)
+	local dx = math.max(0, blo.X - ahi.X, alo.X - bhi.X)
+	local dy = math.max(0, blo.Y - ahi.Y, alo.Y - bhi.Y)
+	local dz = math.max(0, blo.Z - ahi.Z, alo.Z - bhi.Z)
+	return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+-- How deep two boxes interpenetrate (smallest overlap along any axis); 0 if they only touch.
+local function boxPenetration(alo, ahi, blo, bhi)
+	local ox = math.min(ahi.X, bhi.X) - math.max(alo.X, blo.X)
+	local oy = math.min(ahi.Y, bhi.Y) - math.max(alo.Y, blo.Y)
+	local oz = math.min(ahi.Z, bhi.Z) - math.max(alo.Z, blo.Z)
+	if ox <= 0 or oy <= 0 or oz <= 0 then
+		return 0
+	end
+	return math.min(ox, oy, oz)
+end
+
+-- The item a part belongs to: its outermost Model ancestor that doesn't contain
+-- the queried instance, or the part itself.
+local function itemOf(part, target)
+	local best = part
+	local cur = part.Parent
+	while cur and cur ~= workspace and cur ~= game do
+		if cur:IsA("Model") and not (target and (cur == target or target:IsDescendantOf(cur))) then
+			best = cur
+		end
+		cur = cur.Parent
+	end
+	return best
+end
+
+GET.near = function(req)
+	local o = req.opts
+	local target, lo, hi
+	local isPoint = string.match(req.path, "^%s*%-?[%d%.]+%s*,") ~= nil
+	if isPoint then
+		local n = numbers(req.path, { 3 }, "point")
+		local p = Vector3.new(n[1], n[2], n[3])
+		local half = Vector3.zero
+		if o.size then
+			local s = numbers(o.size, { 3 }, "--size")
+			half = Vector3.new(s[1], s[2], s[3]) / 2
+		end
+		lo, hi = p - half, p + half
+	else
+		target = resolve(req.path)
+		lo, hi = instanceAabb(target)
+		if not lo then
+			fail("bad_value", label(target) .. " has no parts to search around")
+		end
+	end
+	local radius = tonumber(o.radius) or 5
+	local limit = tonumber(o.limit) or 30
+	local qlo, qhi = lo - Vector3.one * radius, hi + Vector3.one * radius
+
+	local params = OverlapParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = if target then { workspace.Terrain, target } else { workspace.Terrain }
+	local hits = workspace:GetPartBoundsInBox(CFrame.new((qlo + qhi) / 2), qhi - qlo, params)
+
+	local items, order = {}, {}
+	for _, part in hits do
+		local plo, phi = aabb(part.CFrame, part.Size)
+		local item = itemOf(part, target)
+		local e = items[item]
+		if not e then
+			e = { inst = item, gap = math.huge, pen = 0, parts = 0 }
+			items[item] = e
+			table.insert(order, e)
+		end
+		e.parts += 1
+		e.gap = math.min(e.gap, boxGap(lo, hi, plo, phi))
+		e.pen = math.max(e.pen, boxPenetration(lo, hi, plo, phi))
+	end
+	table.sort(order, function(a, b)
+		if a.gap ~= b.gap then
+			return a.gap < b.gap
+		end
+		return a.pen > b.pen
+	end)
+
+	local zeroBox = (hi - lo).Magnitude < 1e-6
+	local out = {
+		string.format("box pos=%s size=%s radius=%s: %d item%s", vec((lo + hi) / 2), vec(hi - lo), num(radius), #order, if #order == 1 then "" else "s"),
+	}
+	for i, e in order do
+		if i > limit then
+			table.insert(out, string.format("... %d more (lower --radius or raise --limit)", #order - limit))
+			break
+		end
+		local rel
+		if e.pen > 0.05 then
+			rel = "overlaps by " .. num(e.pen)
+		elseif e.gap <= 0.05 then
+			rel = if zeroBox then "contains point" else "touches"
+		else
+			rel = "gap " .. num(e.gap)
+		end
+		local ilo, ihi = instanceAabb(e.inst)
+		local size = if ilo then " size=" .. vec(ihi - ilo) else ""
+		table.insert(out, label(e.inst) .. " " .. rel .. size .. (if e.parts > 1 then " parts=" .. e.parts else ""))
+	end
+	return table.concat(out, "\n")
 end
 
 GET.summary = function(req)
@@ -1068,6 +1388,68 @@ local function create(req)
 	return label(inst)
 end
 
+local function checkMovable(inst)
+	if inst == game or inst.Parent == game or inst:IsA("Terrain") then
+		fail("bad_value", "refusing to move " .. label(inst))
+	end
+end
+
+-- Shift by an offset. Models and parts move by pivot; other containers move
+-- every model/part inside them. Returns how many pivots were moved.
+local function moveBy(inst, offset)
+	if inst:IsA("Terrain") then
+		return 0
+	elseif inst:IsA("PVInstance") then
+		inst:PivotTo(inst:GetPivot() + offset)
+		return 1
+	end
+	local n = 0
+	for _, c in inst:GetChildren() do
+		n += moveBy(c, offset)
+	end
+	return n
+end
+
+-- --to x,y,z keeps the current rotation; x,y,z,rx,ry,rz sets it too.
+local function moveTo(inst, text)
+	if not inst:IsA("PVInstance") then
+		fail("bad_value", label(inst) .. " has no pivot; use --by to shift a folder's contents")
+	end
+	local n = numbers(text, { 3, 6 }, "--to")
+	local cf
+	if #n == 3 then
+		cf = CFrame.new(n[1], n[2], n[3]) * inst:GetPivot().Rotation
+	else
+		cf = CFrame.new(n[1], n[2], n[3]) * CFrame.fromOrientation(math.rad(n[4]), math.rad(n[5]), math.rad(n[6]))
+	end
+	inst:PivotTo(cf)
+end
+
+-- Apply --by / --to; returns the text to print.
+local function applyMove(inst, opts)
+	if opts.by and opts.to then
+		fail("usage", "give --by or --to, not both")
+	end
+	if opts.to then
+		moveTo(inst, opts.to)
+	elseif opts.by then
+		local n = numbers(opts.by, { 3 }, "--by")
+		local moved = moveBy(inst, Vector3.new(n[1], n[2], n[3]))
+		if not inst:IsA("PVInstance") then
+			return "moved " .. moved .. " item" .. (if moved == 1 then "" else "s")
+		end
+	else
+		fail("usage", "move needs --by dx,dy,dz or --to x,y,z[,rx,ry,rz]")
+	end
+	return "pivot=" .. fmt(inst:GetPivot(), false)
+end
+
+local function move(req)
+	local inst = resolve(req.path)
+	checkMovable(inst)
+	return applyMove(inst, req.opts)
+end
+
 local function clone(req)
 	local src = resolve(req.path)
 	local parent = if req.parent then resolve(req.parent) else src.Parent
@@ -1079,6 +1461,9 @@ local function clone(req)
 		copy.Name = req.opts.name
 	end
 	assign(copy, "Parent", parent)
+	if req.opts.by or req.opts.to then
+		return label(copy) .. " " .. applyMove(copy, req.opts)
+	end
 	return label(copy)
 end
 
@@ -1110,38 +1495,128 @@ local function withUndo(name, fn)
 	return res
 end
 
+-- Commands that accept wildcard paths, and whether their path ends in .<Prop>/.<Attr>.
+local EXPANDS = {
+	["get property"] = "leaf", ["get attribute"] = "leaf", ["set property"] = "leaf", ["set attribute"] = "leaf",
+	["get allprops"] = "whole", ["get class"] = "whole", ["get tags"] = "whole", ["get bounds"] = "whole",
+	["get pivot"] = "whole", ["set parent"] = "whole", ["set tags"] = "whole",
+	["move"] = "outer", ["destroy"] = "outer", -- outer: skip matches inside other matches
+}
+
+-- Run `fn` once per instance a wildcard path matches.
+local function expand(req, segs, fn, kind, isWrite)
+	local leaf = kind == "leaf"
+	local count = if leaf then #segs - 1 else #segs
+	if leaf and (#segs < 2 or segs[#segs].index or isWild(segs[#segs])) then
+		fail("usage", "expected <path>.<Name>, got " .. req.path)
+	end
+	local targets = filterInstances(resolveAll(segs, count, req.path), req.opts)
+	if kind == "outer" then
+		local set = {}
+		for _, t in targets do
+			set[t] = true
+		end
+		local outer = {}
+		for _, t in targets do
+			local a, inside = t.Parent, false
+			while a do
+				if set[a] then
+					inside = true
+					break
+				end
+				a = a.Parent
+			end
+			if not inside then
+				table.insert(outer, t)
+			end
+		end
+		targets = outer
+	end
+	if #targets == 0 then
+		fail("not_found", "no instances match " .. req.path .. " with the given --class/--name")
+	end
+	local suffix = if leaf then "." .. quoteName(segs[#segs].name) else ""
+	local paths = {}
+	for i, t in targets do
+		paths[i] = pathOf(t) .. suffix -- all paths first: a write may change siblings' [n]
+	end
+	local results = {}
+	for i, p in paths do
+		local sub = table.clone(req)
+		sub.path = p
+		local ok, res = pcall(fn, sub)
+		if not ok then
+			local code = if type(res) == "table" then res.code else "error"
+			local msg = if type(res) == "table" then res.msg else tostring(res)
+			fail(code, string.format("%s: %s (%d of %d matches%s)", p, msg, i, #paths, if isWrite then "; nothing was changed" else ""))
+		end
+		results[i] = res or ""
+	end
+	if isWrite and #results > 1 then
+		local same = true
+		for _, r in results do
+			if r ~= results[1] then
+				same = false
+				break
+			end
+		end
+		if same then
+			return string.format("%d instances: %s", #results, results[1])
+		end
+	end
+	local out = {}
+	for i, p in paths do
+		local r = results[i]
+		if string.find(r, "\n", 1, true) then
+			table.insert(out, p .. ":\n  " .. string.gsub(r, "\n", "\n  "))
+		else
+			table.insert(out, p .. ": " .. r)
+		end
+	end
+	return table.concat(out, "\n")
+end
+
 local function runOne(req)
 	req.opts = req.opts or {}
 	local ok, res = pcall(function()
+		local fn, undoName
 		if req.verb == "get" then
-			local fn = GET[req.mode]
+			fn = GET[req.mode]
 			if not fn then
 				fail("usage", "unknown get mode " .. tostring(req.mode))
 			end
-			return fn(req)
 		elseif req.verb == "set" then
-			local fn = SET[req.mode]
+			fn = SET[req.mode]
 			if not fn then
 				fail("usage", "unknown set mode " .. tostring(req.mode))
 			end
-			return withUndo("rbxtext set " .. req.mode, function()
-				return fn(req)
-			end)
+			undoName = "rbxtext set " .. req.mode
 		elseif req.verb == "create" then
-			return withUndo("rbxtext create", function()
-				return create(req)
-			end)
+			fn, undoName = create, "rbxtext create"
 		elseif req.verb == "clone" then
-			return withUndo("rbxtext clone", function()
-				return clone(req)
-			end)
+			fn, undoName = clone, "rbxtext clone"
+		elseif req.verb == "move" then
+			fn, undoName = move, "rbxtext move"
 		elseif req.verb == "destroy" then
-			return withUndo("rbxtext destroy", function()
-				return destroy(req)
-			end)
+			fn, undoName = destroy, "rbxtext destroy"
+		else
+			fail("usage", "unknown command " .. tostring(req.verb))
 		end
-		fail("usage", "unknown command " .. tostring(req.verb))
-		return nil
+		local key = req.verb .. (if req.mode then " " .. req.mode else "")
+		local body = function()
+			local kind = EXPANDS[key]
+			if kind and type(req.path) == "string" then
+				local segs = parsePath(req.path)
+				if hasWildcard(segs) then
+					return expand(req, segs, fn, kind, undoName ~= nil)
+				end
+			end
+			return fn(req)
+		end
+		if undoName then
+			return withUndo(undoName, body)
+		end
+		return body()
 	end)
 	if ok then
 		return { ok = true, text = res }
@@ -1186,11 +1661,39 @@ local function setState(new, msg)
 	end
 end
 
-local function runLoop(myGen)
-	local query = "?session=" .. SESSION .. "&place=" .. HttpService:UrlEncode(game.Name) .. "&v=" .. VERSION
+local function sessionQuery()
+	return "?session=" .. SESSION .. "&place=" .. HttpService:UrlEncode(game.Name) .. "&pid=" .. tostring(game.PlaceId) .. "&v=" .. VERSION
+end
+
+-- Runs in its own thread so the bridge keeps hearing from us while a poll is held
+-- open or a command is running. Closing Studio stops it, and the bridge frees the slot.
+local function heartbeatLoop(myGen)
 	while enabled and generation == myGen do
 		local ok, res = pcall(HttpService.RequestAsync, HttpService, {
-			Url = baseUrl .. "/poll" .. query,
+			Url = baseUrl .. "/heartbeat" .. sessionQuery(),
+			Method = "GET",
+		})
+		if generation ~= myGen then
+			break
+		end
+		if ok and res.StatusCode == 409 then
+			setState("conflict", "another Studio window is using the bridge on port " .. port .. "; waiting")
+		end
+		task.wait(HEARTBEAT_SECONDS)
+	end
+end
+
+local function sendDisconnect()
+	task.spawn(pcall, HttpService.RequestAsync, HttpService, {
+		Url = baseUrl .. "/disconnect?session=" .. SESSION,
+		Method = "GET",
+	})
+end
+
+local function runLoop(myGen)
+	while enabled and generation == myGen do
+		local ok, res = pcall(HttpService.RequestAsync, HttpService, {
+			Url = baseUrl .. "/poll" .. sessionQuery(),
 			Method = "GET",
 		})
 		if generation ~= myGen then
@@ -1209,7 +1712,7 @@ local function runLoop(myGen)
 			setState("connected", "connected to " .. baseUrl)
 		elseif res.StatusCode == 409 then
 			setState("conflict", "another Studio window is using the bridge on port " .. port .. "; waiting")
-			task.wait(5)
+			task.wait(HEARTBEAT_SECONDS)
 		else
 			task.wait(1)
 		end
@@ -1219,11 +1722,12 @@ end
 local function start()
 	generation += 1
 	state = "starting"
+	task.spawn(heartbeatLoop, generation)
 	task.spawn(runLoop, generation)
 end
 
 local toolbar = plugin:CreateToolbar("RbxText")
-local button = toolbar:CreateButton("RbxText", "Connect this place to the rbxtext CLI", "rbxasset://textures/Collision.png")
+local button = toolbar:CreateButton("RbxText", "Connect this place to the rbxtext CLI", "rbxassetid://139070735265955")
 button.ClickableWhenViewportHidden = true
 button:SetActive(enabled)
 
@@ -1235,12 +1739,15 @@ button.Click:Connect(function()
 		start()
 	else
 		generation += 1
+		sendDisconnect()
 		print("[RbxText] disconnected")
 	end
 end)
 
+-- Best effort: Studio may exit before this request is sent; the heartbeat timeout covers that.
 plugin.Unloading:Connect(function()
 	generation += 1
+	sendDisconnect()
 end)
 
 if enabled then

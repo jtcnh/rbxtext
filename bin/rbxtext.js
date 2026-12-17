@@ -18,8 +18,9 @@ READ
   get property    <path>.<Prop>      value of one property
   get allprops    <path> [--all]     non-default properties, @attributes, #Tags
                                      (--all: every property, read-only marked (ro))
-  get children    <path>             one line per child
-  get descendants <path> [--depth N] [--limit N] [--class C] [--name S]
+  get children    <path> [--expand]  one line per child; same-named siblings
+                                     collapse to Name[*]<Class> xN (--expand: one each)
+  get descendants <path> [--depth N] [--limit N] [--class C] [--name S] [--expand]
   get parent      <path>
   get class       <path>
   get attribute   <path>.<Attr>
@@ -27,6 +28,9 @@ READ
   get tags        <path>
   get source      <path> [--lines A-B]   script source with line numbers
   get bounds      <path>             position/size/rotation (models, parts, folders)
+  get pivot       <path>             pivot CFrame of a model or part
+  get near <path|x,y,z> [--radius R] [--size x,y,z] [--limit N]
+                                     what is in or around a box: overlaps/touches/gap
   get summary     <path>             descendant count by class
   get selection                      what is selected in Studio
 
@@ -36,7 +40,8 @@ WRITE (each is one undo step in Studio)
   set attribute <path>.<Attr> <value> [--type T]   value nil removes it
   set tags      <path> <a,b,c>               replaces all tags ("" clears)
   create  <ClassName> <path>                 path ends with the new name
-  clone   <path> [<newParentPath>] [--name N]
+  clone   <path> [<newParentPath>] [--name N] [--by dx,dy,dz | --to x,y,z[,rx,ry,rz]]
+  move    <path> --by dx,dy,dz | --to x,y,z[,rx,ry,rz]   pivot-move; --to x,y,z keeps rotation
   destroy <path>
 
   batch                                      run one command per stdin line
@@ -44,7 +49,10 @@ WRITE (each is one undo step in Studio)
 PATHS  game.Workspace.Map.Spawn   (absolute from game)
   Name[n]   n-th child with that name (1-based); shown when siblings share a name
   "a b"     quote names with spaces, dots or brackets: 'game.Workspace."Body Colors"'
-LISTINGS  game.Workspace.Map<Model> +12      <ClassName>, +N = child count
+WILDCARDS  Name[*] every child called Name   * every child   ** any depth
+  for get property/attribute/allprops/class/tags/bounds/pivot, set, move, destroy;
+  narrow with --class C / --name S. A wildcard write is one undo step: all or nothing.
+LISTINGS  game.Workspace.Map<Model> +12      <ClassName>, +N = child count, xN = instances
 VALUES  same text in get and set: 1,2,3 (Vector3)  #ff8000 (Color3)  Plastic (enum)
   x,y,z[,rx,ry,rz] (CFrame, degrees)  game.Workspace.Part (instance)  nil
 
@@ -58,11 +66,12 @@ const EXIT = { usage: 1, error: 1, not_connected: 2, not_found: 3, ambiguous: 4,
 
 const GET_MODES = new Set([
   "property", "allprops", "children", "descendants", "parent", "class",
-  "attribute", "attributes", "tags", "source", "bounds", "summary", "selection",
+  "attribute", "attributes", "tags", "source", "bounds", "pivot", "near", "summary", "selection",
 ]);
 const SET_MODES = new Set(["property", "parent", "attribute", "tags"]);
-const VALUE_FLAGS = new Set(["depth", "limit", "class", "name", "lines", "type", "port", "timeout"]);
-const BOOL_FLAGS = new Set(["all", "help"]);
+const REQ_OPTS = ["depth", "limit", "class", "name", "lines", "type", "by", "to", "radius", "size"];
+const VALUE_FLAGS = new Set([...REQ_OPTS, "port", "timeout"]);
+const BOOL_FLAGS = new Set(["all", "expand", "help"]);
 
 class UsageError extends Error {}
 
@@ -106,8 +115,9 @@ function need(v, what) {
 function buildRequest(pos, opts, rest, line) {
   const [verb, a, b] = pos;
   const req = { verb, line, opts: {} };
-  for (const k of ["depth", "limit", "class", "name", "lines", "type"]) if (opts[k] !== undefined) req.opts[k] = opts[k];
+  for (const k of REQ_OPTS) if (opts[k] !== undefined) req.opts[k] = opts[k];
   if (opts.all) req.opts.all = true;
+  if (opts.expand) req.opts.expand = true;
 
   switch (verb) {
     case "get":
@@ -129,6 +139,11 @@ function buildRequest(pos, opts, rest, line) {
     case "clone":
       req.path = need(a, "path");
       if (b !== undefined) req.parent = b;
+      break;
+    case "move":
+      req.path = need(a, "path");
+      if (opts.by === undefined && opts.to === undefined) throw new UsageError("move needs --by dx,dy,dz or --to x,y,z[,rx,ry,rz]");
+      if (opts.by !== undefined && opts.to !== undefined) throw new UsageError("give --by or --to, not both");
       break;
     case "destroy":
       req.path = need(a, "path");
@@ -261,7 +276,11 @@ async function main() {
         process.exit(EXIT.not_connected);
       }
       console.log(`bridge: running (port ${port}), API dump ${s.apiDump ? "loaded" : "not loaded"}`);
-      console.log(s.pluginConnected ? `studio: connected to "${s.plugin?.place}" (plugin v${s.plugin?.version})` : "studio: not connected");
+      console.log(
+        s.pluginConnected
+          ? `studio: connected to "${s.plugin?.place}" (place id ${s.plugin?.placeId ?? 0}, plugin v${s.plugin?.version}, heard from ${(s.lastHeartbeatMs / 1000).toFixed(1)}s ago)`
+          : "studio: not connected",
+      );
       if (!s.pluginConnected) process.exit(EXIT.not_connected);
       return;
     }
