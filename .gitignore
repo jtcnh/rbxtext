@@ -1,1 +1,4 @@
 node_modules/
+src/plugin-dev.rbxl
+src/plugin-dev.rbxl.lock
+src/ServerStorage/

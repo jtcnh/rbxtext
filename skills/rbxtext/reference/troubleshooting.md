@@ -5,7 +5,7 @@ Check with `rbxtext status` (exit 2 = something is not connected).
 | Symptom | Fix |
 |---|---|
 | `bridge: not running` | Normal; any `get`/`set` starts it. Or `rbxtext serve` in the background |
-| `studio: not connected` | Ask the user to: open a place in Studio, click the **RbxText** toolbar button so it's active, and allow HTTP requests to 127.0.0.1 if Studio asks. Then retry. You can't fix this from the terminal |
+| `studio: not connected` | Ask the user to: open a place in Studio, click the **RbxText** toolbar button to open the RbxText panel, check the IP address is 127.0.0.1 and the port is 7878 (or the `--port` used), press **Connect**, and allow HTTP requests if Studio asks. Then retry. You can't fix this from the terminal |
 | No RbxText toolbar button | Plugin not installed or Studio not restarted: `rbxtext install-plugin`, then the user restarts Studio |
 | Plugin output says "another Studio window is using the bridge" | Only one Studio per bridge. User disconnects the other window, or use `--port` / `RBXTEXT_PORT` for a second bridge (the plugin's port must match) |
 | Exit 7 timeout | Studio is busy (play mode, modal dialog, long script) or the plugin was disabled mid-call. Ask the user to check Studio; raise `--timeout` for big `descendants` calls |

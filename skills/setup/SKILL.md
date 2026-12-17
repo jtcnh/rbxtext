@@ -57,8 +57,9 @@ folders duplicate this plugin: offer to delete them, and only do it on a yes.
 
 ## 5. Connect Studio
 
-Tell the user to open their place in Studio and make sure the **RbxText**
-toolbar button is active. The first time, Studio asks whether RbxText may make
+Tell the user to open their place in Studio, click the **RbxText** toolbar
+button to open the RbxText panel, and press **Connect** (defaults: IP
+`127.0.0.1`, port `7878`); the panel shows the connection status. The first time, Studio asks whether RbxText may make
 HTTP requests to `127.0.0.1`; they must allow it. Then:
 
 ```

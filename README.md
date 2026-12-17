@@ -37,7 +37,10 @@ Requires [Claude Code](https://claude.com/claude-code), Node 20+ and git.
    HTTP requests to `127.0.0.1` when Studio asks), and builds a map of your place.
 
 Run `/rbxtext:setup` again to update. Only one Studio window can use a bridge
-at a time; the **RbxText** toolbar button connects and disconnects it.
+at a time. The **RbxText** toolbar button opens the RbxText panel, where you
+set the bridge's IP address and port and connect or disconnect.
+Its **Show traffic** button opens a log of the commands the plugin runs, with the
+first 100 characters of each result.
 
 ### Without Claude Code / developing rbxtext
 
