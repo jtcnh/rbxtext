@@ -101,6 +101,15 @@ test("a second Studio session is refused while the first is connected", async ()
   });
 });
 
+test("status reports the place id the plugin sends (0 when absent)", async () => {
+  await withServer(async (base) => {
+    await fetch(`${base}/heartbeat?session=s1&place=Game&pid=1234&v=0`);
+    assert.equal((await (await fetch(`${base}/status`)).json()).plugin.placeId, 1234);
+    await fetch(`${base}/heartbeat?session=s1&place=Old&v=0`);
+    assert.equal((await (await fetch(`${base}/status`)).json()).plugin.placeId, 0);
+  });
+});
+
 test("times out when the plugin never answers", async () => {
   await withServer(async (base) => {
     const poll = fetch(`${base}/poll?session=s1`).catch(() => {}); // receives the command but never replies
