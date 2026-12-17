@@ -7,13 +7,16 @@ import http from "node:http";
 import { randomUUID } from "node:crypto";
 
 const POLL_HOLD_MS = 15_000; // how long an idle plugin poll is held open
-const PLUGIN_STALE_MS = POLL_HOLD_MS + 5_000; // plugin considered gone after this
 
+// Liveness: the plugin sends GET /heartbeat every ~2s (polls and results count too).
+// A session that has sent nothing for heartbeatTimeoutMs is dropped, which frees
+// the slot for another Studio window and fails the command it was running.
 export function startServer({
   port,
   host = "127.0.0.1",
   log = console.log,
   connectGraceMs = 8_000, // how long a command waits for a plugin that isn't connected yet
+  heartbeatTimeoutMs = 8_000,
   reflection = null, // Promise<{ propsFor }> | null
 }) {
   const queue = []; // commands not yet sent to Studio
@@ -21,13 +24,72 @@ export function startServer({
   const pending = new Map(); // id -> { res, timer, graceTimer, cmd }
   let busy = null; // id of the command Studio is working on
   let session = null; // the one plugin session we serve
-  let lastPluginSeen = 0;
+  let lastSeen = 0; // last time that session was heard from
   let pluginInfo = null;
   let reflect = null;
   if (reflection) reflection.then((r) => (reflect = r)).catch(() => {});
 
-  const pluginConnected = () =>
-    waitingPolls.length > 0 || busy !== null || Date.now() - lastPluginSeen < PLUGIN_STALE_MS;
+  const pluginConnected = () => session !== null && Date.now() - lastSeen < heartbeatTimeoutMs;
+
+  function graceExpired(id) {
+    const entry = pending.get(id);
+    if (!entry) return;
+    entry.graceTimer = null;
+    if (busy !== id && !pluginConnected()) {
+      finish(id, 503, {
+        ok: false,
+        code: "not_connected",
+        error: "Studio plugin is not connected. Open a place in Studio with the RbxText plugin enabled.",
+      });
+    }
+  }
+
+  function armGrace(id) {
+    const entry = pending.get(id);
+    if (entry && !entry.graceTimer) entry.graceTimer = setTimeout(() => graceExpired(id), connectGraceMs);
+  }
+
+  function dropSession(reason) {
+    if (session === null) return;
+    log(`plugin disconnected: ${reason}`);
+    session = null;
+    pluginInfo = null;
+    for (const p of waitingPolls.splice(0)) {
+      clearTimeout(p.timer);
+      sendJson(p.res, 409, { ok: false, error: "session ended" });
+    }
+    if (busy !== null) {
+      finish(busy, 503, {
+        ok: false,
+        code: "not_connected",
+        error: `Studio disconnected (${reason}) before answering; the command may or may not have run`,
+      });
+    }
+    // Queued commands get the usual grace period for a Studio window to (re)connect.
+    for (const c of queue) armGrace(c.id);
+  }
+
+  // Claim the single plugin slot for session `s`. Returns false if another live session holds it.
+  function claim(s, params) {
+    if (session !== null && s !== session) {
+      if (pluginConnected()) return false;
+      dropSession("heartbeat stopped; replaced by a new Studio session");
+    }
+    if (session === null) {
+      session = s;
+      log(`plugin connected: ${params.get("place")}`);
+    }
+    lastSeen = Date.now();
+    if (params.get("place") !== null) {
+      pluginInfo = { place: params.get("place"), placeId: Number(params.get("pid")) || 0, version: params.get("v") };
+    }
+    return true;
+  }
+
+  const sweep = setInterval(() => {
+    if (session !== null && !pluginConnected()) dropSession(`no heartbeat for ${heartbeatTimeoutMs}ms`);
+  }, Math.max(50, Math.min(1000, heartbeatTimeoutMs / 4)));
+  sweep.unref();
 
   function sendJson(res, status, body) {
     if (res.writableEnded) return;
@@ -62,6 +124,7 @@ export function startServer({
       clearTimeout(poll.timer);
       const entry = pending.get(cmd.id);
       clearTimeout(entry.graceTimer);
+      entry.graceTimer = null;
       busy = cmd.id;
       sendJson(poll.res, 200, cmd);
       return;
@@ -95,6 +158,7 @@ export function startServer({
           plugin: pluginInfo,
           queued: queue.length,
           busy: busy !== null,
+          lastHeartbeatMs: session !== null ? Date.now() - lastSeen : null,
           apiDump: reflect !== null,
         });
       }
@@ -122,18 +186,8 @@ export function startServer({
           () => finish(id, 504, { ok: false, code: "timeout", error: `timed out after ${timeoutMs}ms waiting for Studio` }),
           timeoutMs,
         );
-        if (!pluginConnected()) {
-          entry.graceTimer = setTimeout(() => {
-            if (busy !== id && !pluginConnected()) {
-              finish(id, 503, {
-                ok: false,
-                code: "not_connected",
-                error: "Studio plugin is not connected. Open a place in Studio with the RbxText plugin enabled.",
-              });
-            }
-          }, connectGraceMs);
-        }
         pending.set(id, entry);
+        if (!pluginConnected()) armGrace(id);
         res.on("close", () => {
           if (pending.has(id) && !res.writableEnded) finish(id, 499, { ok: false, error: "client closed" });
         });
@@ -150,25 +204,29 @@ export function startServer({
         return sendJson(res, 200, { ok: true, props });
       }
 
+      const conflict = () =>
+        sendJson(res, 409, {
+          ok: false,
+          error: `another Studio window ("${pluginInfo?.place}") is already connected to this rbxtext bridge`,
+        });
+
+      if (req.method === "GET" && url.pathname === "/heartbeat") {
+        if (!claim(url.searchParams.get("session") ?? "default", url.searchParams)) return conflict();
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === "GET" && url.pathname === "/disconnect") {
+        if (url.searchParams.get("session") === session) dropSession("plugin disconnected or Studio closed");
+        return sendJson(res, 200, { ok: true });
+      }
+
       if (req.method === "GET" && url.pathname === "/poll") {
-        const s = url.searchParams.get("session") ?? "default";
-        if (session !== null && s !== session && pluginConnected()) {
-          return sendJson(res, 409, {
-            ok: false,
-            error: `another Studio window ("${pluginInfo?.place}") is already connected to this rbxtext bridge`,
-          });
-        }
-        if (s !== session) {
-          session = s;
-          log(`plugin connected: ${url.searchParams.get("place")}`);
-        }
-        lastPluginSeen = Date.now();
-        pluginInfo = { place: url.searchParams.get("place"), version: url.searchParams.get("v") };
+        if (!claim(url.searchParams.get("session") ?? "default", url.searchParams)) return conflict();
         const poll = { res };
         poll.timer = setTimeout(() => {
+          // An expired hold says nothing about liveness; only the heartbeat does.
           const i = waitingPolls.indexOf(poll);
           if (i !== -1) waitingPolls.splice(i, 1);
-          lastPluginSeen = Date.now();
           res.writeHead(204);
           res.end();
         }, POLL_HOLD_MS);
@@ -185,8 +243,8 @@ export function startServer({
       }
 
       if (req.method === "POST" && url.pathname === "/result") {
-        lastPluginSeen = Date.now();
         const body = await readBody(req);
+        if (session !== null && body.id === busy) lastSeen = Date.now();
         const delivered = finish(
           body.id,
           body.ok ? 200 : 422,
@@ -204,6 +262,8 @@ export function startServer({
       sendJson(res, 400, { ok: false, code: "usage", error: String(e.message || e) });
     }
   });
+
+  server.on("close", () => clearInterval(sweep));
 
   return new Promise((resolve, reject) => {
     server.once("error", reject);

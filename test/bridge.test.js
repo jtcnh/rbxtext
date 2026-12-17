@@ -126,3 +126,61 @@ test("reflect serves property metadata when an API dump is loaded", async () => 
     { reflection: Promise.resolve(fakeDump) },
   );
 });
+
+// ---- heartbeat / Studio closing ----
+
+const hb = (base, session = "s1") => fetch(`${base}/heartbeat?session=${session}&place=P&v=0`);
+
+test("heartbeats keep a session alive while its poll is held", async () => {
+  await withServer(
+    async (base) => {
+      fetch(`${base}/poll?session=s1&place=One&v=0`).catch(() => {});
+      for (let i = 0; i < 6; i++) {
+        await sleep(100);
+        assert.equal((await hb(base)).status, 200);
+      }
+      assert.equal((await (await fetch(`${base}/status`)).json()).pluginConnected, true);
+      assert.equal((await fetch(`${base}/poll?session=s2&place=Two&v=0`)).status, 409);
+    },
+    { heartbeatTimeoutMs: 300 },
+  );
+});
+
+test("a closed Studio (no heartbeat) frees the slot for a new one", async () => {
+  await withServer(
+    async (base) => {
+      fetch(`${base}/poll?session=s1&place=One&v=0`).catch(() => {}); // held, then Studio "closes"
+      await sleep(500);
+      const status = await (await fetch(`${base}/status`)).json();
+      assert.equal(status.pluginConnected, false);
+      assert.equal((await hb(base, "s2")).status, 200);
+      const s2 = await (await fetch(`${base}/status`)).json();
+      assert.equal(s2.pluginConnected, true);
+    },
+    { heartbeatTimeoutMs: 300 },
+  );
+});
+
+test("a command in progress fails fast when Studio stops heartbeating", async () => {
+  await withServer(
+    async (base) => {
+      fetch(`${base}/poll?session=s1`).catch(() => {}); // takes the command, never answers
+      await sleep(50);
+      const started = Date.now();
+      const res = await command(base, [{ verb: "get", mode: "class", path: "game" }], 10_000);
+      assert.equal(res.status, 503);
+      assert.equal((await res.json()).code, "not_connected");
+      assert.ok(Date.now() - started < 2000, "should not wait for the 10s command timeout");
+    },
+    { heartbeatTimeoutMs: 300 },
+  );
+});
+
+test("/disconnect frees the slot immediately", async () => {
+  await withServer(async (base) => {
+    await hb(base, "s1");
+    assert.equal((await hb(base, "s2")).status, 409);
+    await fetch(`${base}/disconnect?session=s1`);
+    assert.equal((await hb(base, "s2")).status, 200);
+  });
+});
