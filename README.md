@@ -1,3 +1,5 @@
+<p align="center"><img src="logo500.png" alt="rbxtext logo" width="200"></p>
+
 # rbxtext
 
 Read and edit the place open in Roblox Studio from the command line, with terse
@@ -28,6 +30,13 @@ changing the plugin.
 Restart Studio and open a place. The first time, Studio asks whether RbxText
 may make HTTP requests to `127.0.0.1`: allow it. The **RbxText** toolbar button
 connects and disconnects. Only one Studio window can use a bridge at a time.
+
+### Claude skills
+
+`skill/` holds two Claude skills: `rbxtext` (command sheet, workflows and
+per-place maps of known paths) and `rbxtext-setup`. Install them with
+`powershell -ExecutionPolicy Bypass -File .\skill\install-skills.ps1`; see
+[skill/README.md](skill/README.md).
 
 ## Usage
 

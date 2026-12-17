@@ -1,1 +1,3 @@
 node_modules/
+skill/rbxtext/places/*.md
+!skill/rbxtext/places/README.md
